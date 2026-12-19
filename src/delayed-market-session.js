@@ -1,0 +1,675 @@
+'use strict';
+/**
+ * TR-001 · delayed-market-session.js (Tavi) — Milestone 2 (Delayed Market Paper Timeline)
+ *
+ * Unified delayed-cutoff session engine for Market (Paper) mode.
+ *
+ * Hard invariants:
+ *   1. Target 20 seconds behind exchange time where permitted (default targetDelayMs = 20000).
+ *   2. Honor longer native provider delays without adding a second delay:
+ *        effectiveDelayMs = max(targetDelayMs, providerNativeDelayMs)
+ *        additionalDelayMs = max(0, targetDelayMs - providerNativeDelayMs)
+ *   3. Single unified cutoff clock (cutoffMs = nowMs - effectiveDelayMs) gates ALL of:
+ *        - chart history (only REST bars with openMs + intervalMs <= cutoffMs)
+ *        - live ticks & candle rollovers (ticks with timeMs > cutoffMs stay buffered)
+ *        - multi-strategy signals (completed bars <= cutoffMs only)
+ *        - simulated fills (manual or opt-in auto)
+ *        - stop-loss & take-profit exit checks
+ *        - $5,000 virtual account P&L, drawdown, and daily loss lock
+ *   4. Pause all simulated fills when feed is disconnected, stale, or warming up the delay buffer.
+ *   5. Strictly isolate synthetic data from Market (Paper) sessions — reject simulated seeds/ticks
+ *      with zero silent substitution.
+ *
+ * Pure, deterministic, zero DOM dependency, zero network I/O.
+ * CommonJS + browser global (globalThis.Tr001DelayedSession).
+ */
+const Tr001DelayedSession = (() => {
+  const Feed = typeof require === 'function' ? require('./live-feed.js') : globalThis.Tr001LiveFeed;
+  const MS = typeof require === 'function' ? require('./multi-strategy.js') : globalThis.Tr001MultiStrategy;
+  const Threshold = typeof require === 'function' ? require('./threshold.js') : globalThis.Tr001Threshold;
+  const Sizing = typeof require === 'function' ? require('./position-sizing.js') : globalThis.Tr001PositionSizing;
+  const Risk = typeof require === 'function' ? require('./risk-drawdown.js') : globalThis.Tr001RiskDrawdown;
+
+  const SIZE_STEP = Object.freeze({ crypto: 0.0001, stocks: 0.01, forex: 1, futures: 0.01 });
+  const iso = ms => (typeof ms === 'number' && Number.isFinite(ms)) ? new Date(ms).toISOString().replace('.000Z', 'Z') : null;
+  const finite = n => typeof n === 'number' && Number.isFinite(n);
+
+  let nextSessionSeq = 1;
+
+  function createDelayedMarketSession(config = {}) {
+    const symInfo = Feed.getSymbol(config.symbol || 'BTC-USD');
+    const tfInfo = Feed.getTimeframe(config.timeframe || '1m');
+    const startingBalance = finite(config.startingBalance) && config.startingBalance > 0 ? config.startingBalance : 5000;
+    const dailyLossLimit = config.dailyLossLimit === null ? null : (finite(config.dailyLossLimit) && config.dailyLossLimit > 0 ? config.dailyLossLimit : 150);
+    const drawdownLockPct = finite(config.drawdownLockPct) && config.drawdownLockPct > 0 ? config.drawdownLockPct : 10;
+    const riskFraction = finite(config.riskFraction) && config.riskFraction > 0 && config.riskFraction < 1 ? config.riskFraction : 0.01;
+    const staleThresholdMs = finite(config.staleThresholdMs) && config.staleThresholdMs > 0 ? config.staleThresholdMs : Feed.DEFAULT_STALE_THRESHOLD_MS;
+    const maxBars = finite(config.maxBars) && config.maxBars >= 50 ? config.maxBars : 600;
+    const targetDelayMs = finite(config.targetDelayMs) && config.targetDelayMs >= 0 ? config.targetDelayMs : Feed.TARGET_DELAY_MS;
+
+    const policyNorm = Threshold.normalizeThresholdSetting({
+      threshold: config.threshold !== undefined ? config.threshold : Threshold.DEFAULT_THRESHOLD,
+      autoExecute: Boolean(config.autoExecute)
+    });
+
+    // sessionMode 'market' (default) = real delayed-cutoff Market (Paper): synthetic data strictly rejected.
+    // sessionMode 'simulated-demo' = explicit, isolated Simulated Demo Stream for unconnected non-crypto assets.
+    const sessionMode = config.sessionMode === undefined ? 'market' : config.sessionMode;
+    if (sessionMode !== 'market' && sessionMode !== 'simulated-demo') throw Error("sessionMode must be 'market' or 'simulated-demo'.");
+    const isSimulatedDemo = sessionMode === 'simulated-demo';
+    if (isSimulatedDemo && symInfo.assetClass === 'crypto') throw Error('Simulated Demo Stream is only for non-crypto assets without a connected live provider; crypto uses real Market (Paper).');
+    const sessionId = (isSimulatedDemo ? 'sd-' : 'mp-') + (nextSessionSeq++);
+    let threshold = policyNorm.threshold;
+    let autoExecute = policyNorm.autoExecute;
+    let providerId = config.providerId || (isSimulatedDemo ? 'simulated-demo' : 'none');
+    let providerLabel = config.providerLabel || (isSimulatedDemo ? 'Simulated Demo Stream' : 'No ' + Feed.ASSET_CLASSES[symInfo.assetClass].label + ' provider');
+    let rightsNote = config.rightsNote || Feed.getProviderMetadata(providerId).rightsNote;
+    let delayPolicy = Feed.computeDelayPolicy({ targetDelayMs, providerNativeDelayMs: config.providerNativeDelayMs ?? 0 });
+
+    let candleState = Feed.createCandleState({ bars: [], timeframe: tfInfo.id, maxBars, allCompleted: true });
+    let pendingTicks = [];
+    let tickSeq = 0;
+
+    let connectionState = 'disconnected'; // 'connected' | 'reconnecting' | 'disconnected'
+    let statusDetail = 'Awaiting market data connection.';
+    let lastReceivedWallMs = null;
+    let lastReleasedExchangeMs = null;
+    let hasReleasedLiveTick = false;
+    let lastNowMs = null;
+    let cutoffMs = null;
+    let feedHealth = 'disconnected'; // 'connected' | 'buffering' | 'stale' | 'disconnected'
+    let fillsPaused = true;
+    let fillsPausedReason = 'Feed disconnected — simulated fills paused.';
+
+    let evaluation = null;
+    let signals = [];
+    let lastEvalCompleted = -1;
+    let lastAutoSignalBarIndex = -1;
+    let pendingAutoOrder = null;
+
+    let balance = startingBalance;
+    let risk = Risk.createRiskTracker({ startingBalance, dailyLossLimit });
+    let position = null;
+    let trades = [];
+    let lastMarkMs = 0;
+
+    let droppedFutureSeedBars = 0;
+    let rejectedSyntheticTicks = 0;
+    let pausedFillAttempts = 0;
+    let destroyed = false;
+
+    // ---- paper account persistence across timeframe / symbol / mode switches ----
+    // A session's paper ACCOUNT (balance, realized P&L, daily P&L, peaks, drawdown, loss locks,
+    // trade history, open position) can be exported and handed to the next session of the SAME
+    // account bucket ('market' or 'simulated-demo'). Buckets never mix.
+    function exportAccountState() {
+      return {
+        version: 1,
+        sessionMode,
+        startingBalance,
+        dailyLossLimit,
+        drawdownLockPct,
+        balance,
+        position: position ? { ...position } : null,
+        trades: trades.map(t => ({ ...t })),
+        lastMarkMs,
+        riskState: risk.exportState()
+      };
+    }
+
+    function restoreAccountState(acct) {
+      if (!acct || typeof acct !== 'object') throw Error('accountState must be an object.');
+      if (acct.sessionMode !== sessionMode) {
+        throw Error('Account bucket mismatch: cannot restore a ' + acct.sessionMode + ' account into a ' + sessionMode + ' session.');
+      }
+      if (acct.startingBalance !== startingBalance) throw Error('accountState startingBalance does not match session startingBalance.');
+      if (!finite(acct.balance)) throw Error('accountState.balance must be finite.');
+      if (!Array.isArray(acct.trades)) throw Error('accountState.trades must be an array.');
+      risk.importState(acct.riskState);
+      balance = acct.balance;
+      position = acct.position ? { ...acct.position } : null;
+      trades = acct.trades.map(t => ({ ...t }));
+      lastMarkMs = finite(acct.lastMarkMs) ? acct.lastMarkMs : 0;
+    }
+
+    if (config.accountState !== undefined && config.accountState !== null) restoreAccountState(config.accountState);
+
+    function allBars() { return Feed.allBars(candleState); }
+    function completedBars() { return Feed.completedBars(candleState); }
+    function lastPrice() {
+      const b = allBars();
+      return b.length ? b[b.length - 1].close : null;
+    }
+
+    function unrealizedAt(px) {
+      if (!position || px === null || position.symbol !== symInfo.symbol) return 0;
+      return (px - position.entry) * (position.direction === 'Long' ? 1 : -1) * position.size * position.multiplier;
+    }
+
+    function gatedLedgerTs(eventMs) {
+      const cap = cutoffMs !== null ? cutoffMs : eventMs;
+      const clamped = Math.min(eventMs, cap);
+      const t = Math.max(clamped, lastMarkMs);
+      // Never exceed cutoffMs if cutoffMs is set
+      const finalMs = cutoffMs !== null ? Math.min(t, cutoffMs) : t;
+      lastMarkMs = Math.max(lastMarkMs, finalMs);
+      return iso(lastMarkMs);
+    }
+
+    function markLedger(eventMs, px) {
+      if (!finite(eventMs)) return;
+      try {
+        risk.markToMarket(gatedLedgerTs(eventMs), unrealizedAt(px));
+      } catch (_) { /* non-decreasing guard */ }
+    }
+
+    function computeHealth(nowMs) {
+      const cMs = nowMs - delayPolicy.effectiveDelayMs;
+      if (connectionState !== 'connected') {
+        return {
+          feedHealth: 'disconnected',
+          fillsPaused: true,
+          fillsPausedReason: connectionState === 'reconnecting'
+            ? 'Feed reconnecting — simulated fills paused.'
+            : 'Feed disconnected — simulated fills paused.'
+        };
+      }
+      if (lastReceivedWallMs === null || (nowMs - lastReceivedWallMs) > staleThresholdMs) {
+        return {
+          feedHealth: 'stale',
+          fillsPaused: true,
+          fillsPausedReason: 'Feed stale (no fresh exchange update within ' + Math.round(staleThresholdMs / 1000) + 's) — simulated fills paused.'
+        };
+      }
+      if (!hasReleasedLiveTick && pendingTicks.length > 0) {
+        return {
+          feedHealth: 'buffering',
+          fillsPaused: true,
+          fillsPausedReason: 'Buffering ' + Math.round(delayPolicy.effectiveDelayMs / 1000) + 's delay window — simulated fills paused until delayed ticks release.'
+        };
+      }
+      if (lastReleasedExchangeMs === null || (cMs - lastReleasedExchangeMs) > staleThresholdMs) {
+        if (pendingTicks.length > 0) {
+          return {
+            feedHealth: 'buffering',
+            fillsPaused: true,
+            fillsPausedReason: 'Buffering ' + Math.round(delayPolicy.effectiveDelayMs / 1000) + 's delay window — simulated fills paused until delayed ticks release.'
+          };
+        }
+        return {
+          feedHealth: 'stale',
+          fillsPaused: true,
+          fillsPausedReason: 'Feed stale (released data behind cutoff by > ' + Math.round(staleThresholdMs / 1000) + 's) — simulated fills paused.'
+        };
+      }
+      return {
+        feedHealth: 'connected',
+        fillsPaused: false,
+        fillsPausedReason: null
+      };
+    }
+
+    function updateHealth(nowMs) {
+      const h = computeHealth(nowMs);
+      feedHealth = h.feedHealth;
+      fillsPaused = h.fillsPaused;
+      fillsPausedReason = h.fillsPausedReason;
+    }
+
+    function evaluateSignals() {
+      const done = completedBars();
+      if (!done.length) {
+        evaluation = null;
+        signals = [];
+        lastEvalCompleted = 0;
+        return;
+      }
+      const opts = { threshold, digits: symInfo.digits };
+      evaluation = MS.evaluateAt(done, done.length - 1, opts);
+      const rawSignals = MS.scanSignals(done, { ...opts, minScore: 50 });
+      signals = rawSignals.slice(-12).reverse().map(s => ({
+        ...s,
+        id: symInfo.symbol + '-' + tfInfo.id + '-' + s.barIndex,
+        releasedCutoffUtc: iso(cutoffMs)
+      }));
+      lastEvalCompleted = done.length;
+
+      if (autoExecute && evaluation && evaluation.passed && evaluation.plan && evaluation.barIndex > lastAutoSignalBarIndex) {
+        lastAutoSignalBarIndex = evaluation.barIndex;
+        if (!position) {
+          pendingAutoOrder = {
+            direction: evaluation.direction,
+            stop: evaluation.plan.stop,
+            target: evaluation.plan.target,
+            sourceLabel: 'Auto signal (bar ' + evaluation.barIndex + ', score ' + evaluation.compositeScore.toFixed(1) + ')'
+          };
+        }
+      }
+    }
+
+    function openInternal(direction, stop, target, sourceLabel, fillPrice, eventMs) {
+      if (position) return { ok: false, code: 'POSITION_OPEN', reason: 'A paper position is already open. Close it first.' };
+      if (!finite(fillPrice) || fillPrice <= 0) return { ok: false, code: 'NO_PRICE', reason: 'No released price available yet.' };
+      const ts = gatedLedgerTs(eventMs);
+      const gate = risk.canOpenNewEntry(ts);
+      if (!gate.allowed) return { ok: false, code: 'DAILY_LOSS_LOCK', reason: 'Blocked: daily loss lock is active (' + gate.reason + ').' };
+      const snap = risk.snapshot();
+      if (snap.markedToMarketDrawdownPct >= drawdownLockPct) {
+        return { ok: false, code: 'DRAWDOWN_LOCK', reason: 'Blocked: drawdown lock (' + snap.markedToMarketDrawdownPct.toFixed(2) + '% >= ' + drawdownLockPct + '%).' };
+      }
+      const bracket = direction === 'Long' ? stop < fillPrice && fillPrice < target : target < fillPrice && fillPrice < stop;
+      if (![stop, target].every(v => finite(v) && v > 0) || !bracket) {
+        return { ok: false, code: 'INVALID_BRACKET', reason: 'Current released price is outside the stop/target bracket.' };
+      }
+      const sizing = Sizing.sizePosition({
+        accountEquity: balance, riskFraction, entry: fillPrice, stop, direction,
+        instrumentMultiplier: symInfo.multiplier, sizeStep: SIZE_STEP[symInfo.assetClass]
+      });
+      if (!sizing.ok) return { ok: false, code: 'SIZING_REJECTED', reason: 'Sizing rejected: ' + sizing.errors.map(e => e.code).join(', ') };
+      position = {
+        symbol: symInfo.symbol,
+        direction,
+        entry: fillPrice,
+        stop,
+        target,
+        size: sizing.size,
+        multiplier: symInfo.multiplier,
+        riskAtStop: sizing.riskAtStop,
+        openedAt: ts,
+        openedCutoffUtc: iso(cutoffMs),
+        source: sourceLabel
+      };
+      markLedger(eventMs, fillPrice);
+      return { ok: true, position: { ...position } };
+    }
+
+    function closeInternal(exitPrice, reason, eventMs) {
+      if (!position) return { ok: false, code: 'NO_POSITION', reason: 'No open paper position.' };
+      const p = position;
+      const pnl = Math.round(((exitPrice - p.entry) * (p.direction === 'Long' ? 1 : -1) * p.size * p.multiplier) * 1e8) / 1e8;
+      const ts = gatedLedgerTs(eventMs);
+      risk.recordClosedTrade(ts, pnl);
+      balance = Math.round((balance + pnl) * 1e8) / 1e8;
+      const trade = { ...p, exit: exitPrice, pnl, reason, closedAt: ts, closedCutoffUtc: iso(cutoffMs) };
+      trades.unshift(trade);
+      position = null;
+      return { ok: true, trade };
+    }
+
+    function checkExitsAt(price, eventMs) {
+      if (!position || position.symbol !== symInfo.symbol || fillsPaused) return null;
+      if (position.direction === 'Long') {
+        if (price <= position.stop) return closeInternal(position.stop, 'Stop-loss triggered', eventMs);
+        if (price >= position.target) return closeInternal(position.target, 'Take-profit reached', eventMs);
+      } else {
+        if (price >= position.stop) return closeInternal(position.stop, 'Stop-loss triggered', eventMs);
+        if (price <= position.target) return closeInternal(position.target, 'Take-profit reached', eventMs);
+      }
+      return null;
+    }
+
+    function insertPendingTick(tick) {
+      const item = { ...tick, seq: ++tickSeq };
+      // Maintain ascending (timeMs, seq) order
+      let idx = pendingTicks.length;
+      while (idx > 0 && pendingTicks[idx - 1].timeMs > item.timeMs) idx--;
+      pendingTicks.splice(idx, 0, item);
+    }
+
+    function seedHistory(seed = {}, nowMs = Date.now()) {
+      if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
+      if (!finite(nowMs)) throw Error('nowMs must be a finite number.');
+      if (seed.simulated === true && !isSimulatedDemo) {
+        rejectedSyntheticTicks++;
+        return { ok: false, code: 'SYNTHETIC_ISOLATED', reason: 'Synthetic data cannot be loaded into a Market (Paper) session.' };
+      }
+      if (isSimulatedDemo && seed.simulated !== true) {
+        return { ok: false, code: 'REAL_DATA_ISOLATED', reason: 'Real market data cannot be loaded into a Simulated Demo Stream session.' };
+      }
+      if (seed.providerId) providerId = seed.providerId;
+      if (seed.providerLabel) providerLabel = seed.providerLabel;
+      if (seed.rightsNote) rightsNote = seed.rightsNote;
+      if (finite(seed.providerNativeDelayMs) && seed.providerNativeDelayMs >= 0) {
+        delayPolicy = Feed.computeDelayPolicy({ targetDelayMs, providerNativeDelayMs: seed.providerNativeDelayMs });
+      }
+      lastNowMs = nowMs;
+      cutoffMs = nowMs - delayPolicy.effectiveDelayMs;
+
+      const { admitted, droppedCount } = Feed.filterBarsByCutoff(seed.bars || [], cutoffMs, tfInfo.ms);
+      droppedFutureSeedBars += droppedCount;
+
+      const existing = allBars();
+      if (!existing.length) {
+        candleState = Feed.createCandleState({ bars: admitted, timeframe: tfInfo.id, maxBars, allCompleted: true });
+      } else if (admitted.length) {
+        // Reconnect backfill: append only strictly newer completed bars without mutating released history
+        const lastExistingOpenMs = Date.parse(existing[existing.length - 1].timestampUtc);
+        const newer = admitted.filter(b => Date.parse(b.timestampUtc) > lastExistingOpenMs);
+        if (newer.length) {
+          const mergedCompleted = candleState.active
+            ? [...candleState.completed, candleState.active, ...newer]
+            : [...candleState.completed, ...newer];
+          candleState = Feed.createCandleState({ bars: mergedCompleted, timeframe: tfInfo.id, maxBars, allCompleted: true });
+        }
+      }
+
+      if (candleState.completed.length) {
+        const lastBar = candleState.completed[candleState.completed.length - 1];
+        const barCloseMs = Date.parse(lastBar.timestampUtc) + tfInfo.ms;
+        const safeCloseMs = Math.min(barCloseMs, cutoffMs);
+        if (lastReleasedExchangeMs === null || safeCloseMs > lastReleasedExchangeMs) {
+          lastReleasedExchangeMs = safeCloseMs;
+        }
+      }
+
+      evaluateSignals();
+      updateHealth(nowMs);
+      return { ok: true, admittedCount: admitted.length, droppedCount, cutoffMs };
+    }
+
+    function setConnectionStatus(st = {}, nowMs = Date.now()) {
+      if (destroyed) return getStatus();
+      if (!finite(nowMs)) throw Error('nowMs must be a finite number.');
+      if (st.providerId) providerId = st.providerId;
+      if (st.providerLabel) providerLabel = st.providerLabel;
+      if (st.rightsNote) rightsNote = st.rightsNote;
+      if (finite(st.providerNativeDelayMs) && st.providerNativeDelayMs >= 0) {
+        delayPolicy = Feed.computeDelayPolicy({ targetDelayMs, providerNativeDelayMs: st.providerNativeDelayMs });
+      }
+      if (st.detail) statusDetail = st.detail;
+
+      if (st.kind === 'simulated' && isSimulatedDemo) {
+        connectionState = 'connected';
+        if (lastReceivedWallMs === null) lastReceivedWallMs = nowMs;
+        statusDetail = st.detail || 'Simulated Demo Stream running (not live market data).';
+      } else if (st.kind === 'simulated') {
+        rejectedSyntheticTicks++;
+        connectionState = 'disconnected';
+        statusDetail = 'Synthetic stream rejected — isolated from Market (Paper).';
+      } else if (st.kind === 'live' || st.kind === 'connected') {
+        connectionState = 'connected';
+        if (lastReceivedWallMs === null) lastReceivedWallMs = nowMs;
+      } else if (st.kind === 'reconnecting') {
+        connectionState = 'reconnecting';
+      } else if (st.kind === 'disconnected' || st.kind === 'snapshot') {
+        connectionState = 'disconnected';
+      }
+      return advanceClock(nowMs);
+    }
+
+    function ingestTick(rawTick, nowMs = Date.now()) {
+      if (destroyed) return { ok: false, code: 'SESSION_DESTROYED' };
+      if (!finite(nowMs)) throw Error('nowMs must be a finite number.');
+      if (rawTick && rawTick.simulated === true && !isSimulatedDemo) {
+        rejectedSyntheticTicks++;
+        return { ok: false, code: 'SYNTHETIC_ISOLATED', reason: 'Synthetic ticks are rejected in Market (Paper) mode.' };
+      }
+      if (isSimulatedDemo && (!rawTick || rawTick.simulated !== true)) {
+        return { ok: false, code: 'REAL_DATA_ISOLATED', reason: 'Unlabeled/real ticks are not mixed into a Simulated Demo Stream session.' };
+      }
+      const tick = Feed.normalizeTick(rawTick);
+      if (!tick) return { ok: false, code: 'INVALID_TICK' };
+
+      if (rawTick.provider) providerId = rawTick.provider;
+      if (finite(rawTick.nativeDelayMs) && rawTick.nativeDelayMs >= 0) {
+        delayPolicy = Feed.computeDelayPolicy({ targetDelayMs, providerNativeDelayMs: rawTick.nativeDelayMs });
+      }
+
+      lastReceivedWallMs = nowMs;
+      connectionState = 'connected';
+      insertPendingTick(tick);
+      const st = advanceClock(nowMs);
+      return { ok: true, buffered: tick.timeMs > st.cutoffMs, cutoffMs: st.cutoffMs, status: st };
+    }
+
+    function heartbeat(nowMs = Date.now()) {
+      if (destroyed) return getStatus();
+      if (!finite(nowMs)) throw Error('nowMs must be a finite number.');
+      if (connectionState === 'connected') lastReceivedWallMs = nowMs;
+      return advanceClock(nowMs);
+    }
+
+    function advanceClock(nowMs = Date.now()) {
+      if (destroyed) return getStatus();
+      if (!finite(nowMs)) throw Error('nowMs must be a finite number.');
+      lastNowMs = nowMs;
+      cutoffMs = nowMs - delayPolicy.effectiveDelayMs;
+      updateHealth(nowMs);
+
+      // Drain buffered ticks whose exchange timestamp <= cutoffMs in strict chronological order
+      let releasedCount = 0;
+      while (pendingTicks.length > 0 && pendingTicks[0].timeMs <= cutoffMs) {
+        const tick = pendingTicks.shift();
+        candleState = Feed.applyTick(candleState, tick);
+        if (lastReleasedExchangeMs === null || tick.timeMs > lastReleasedExchangeMs) {
+          lastReleasedExchangeMs = tick.timeMs;
+        }
+        hasReleasedLiveTick = true;
+        releasedCount++;
+        updateHealth(nowMs);
+
+        if (completedBars().length !== lastEvalCompleted) {
+          evaluateSignals();
+        }
+
+        if (!fillsPaused) {
+          if (pendingAutoOrder && !position) {
+            const ord = pendingAutoOrder;
+            pendingAutoOrder = null;
+            openInternal(ord.direction, ord.stop, ord.target, ord.sourceLabel, tick.price, tick.timeMs);
+          }
+          checkExitsAt(tick.price, tick.timeMs);
+        }
+        markLedger(tick.timeMs, tick.price);
+      }
+
+      // Clock rollover strictly at cutoffMs (NEVER nowMs) when feed is connected
+      if (feedHealth === 'connected' && candleState.active) {
+        const before = candleState.rollovers;
+        candleState = Feed.rollByClock(candleState, cutoffMs, false);
+        if (candleState.rollovers !== before) {
+          evaluateSignals();
+        }
+      }
+
+      updateHealth(nowMs);
+      return getStatus();
+    }
+
+    function openPaperOrder({ direction, stop, target, sourceLabel = 'Manual paper order' } = {}, nowMs = lastNowMs ?? Date.now()) {
+      if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
+      if (finite(nowMs)) advanceClock(nowMs);
+      if (fillsPaused) {
+        pausedFillAttempts++;
+        return { ok: false, code: 'FILLS_PAUSED', reason: fillsPausedReason };
+      }
+      const px = lastPrice();
+      const eventMs = lastReleasedExchangeMs !== null ? Math.min(lastReleasedExchangeMs, cutoffMs) : cutoffMs;
+      return openInternal(direction, stop, target, sourceLabel, px, eventMs);
+    }
+
+    function closePaperOrder({ reason = 'Manual close' } = {}, nowMs = lastNowMs ?? Date.now()) {
+      if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
+      if (finite(nowMs)) advanceClock(nowMs);
+      if (fillsPaused) {
+        pausedFillAttempts++;
+        return { ok: false, code: 'FILLS_PAUSED', reason: fillsPausedReason };
+      }
+      const px = lastPrice();
+      if (px === null) return { ok: false, code: 'NO_PRICE', reason: 'No released price available.' };
+      const eventMs = lastReleasedExchangeMs !== null ? Math.min(lastReleasedExchangeMs, cutoffMs) : cutoffMs;
+      return closeInternal(px, reason, eventMs);
+    }
+
+    function setThreshold(rawThreshold) {
+      threshold = Threshold.clampThreshold(rawThreshold);
+      evaluateSignals();
+      return threshold;
+    }
+
+    function getStatus() {
+      const asOfMs = lastReleasedExchangeMs !== null ? lastReleasedExchangeMs : cutoffMs;
+      const actualLagMs = (lastNowMs !== null && asOfMs !== null) ? Math.max(0, lastNowMs - asOfMs) : null;
+      const sourceKind = isSimulatedDemo ? (feedHealth === 'connected' ? 'simulated-demo' : (feedHealth === 'buffering' ? 'buffering' : (feedHealth === 'stale' ? 'stale' : 'disconnected')))
+        : feedHealth === 'connected' ? 'live'
+        : feedHealth === 'buffering' ? 'buffering'
+        : feedHealth === 'stale' ? 'stale'
+        : (connectionState === 'reconnecting' ? 'reconnecting' : 'disconnected');
+      return Object.freeze({
+        sessionId,
+        mode: isSimulatedDemo ? 'simulated-demo' : 'market-paper',
+        sessionMode,
+        simulated: isSimulatedDemo,
+        symbol: symInfo.symbol,
+        assetClass: symInfo.assetClass,
+        timeframe: tfInfo.id,
+        providerId,
+        providerLabel,
+        sourceKind,
+        sourceBadge: isSimulatedDemo && sourceKind === 'simulated-demo'
+          ? Feed.SIMULATED_DEMO_BADGE
+          : Feed.describeSource({ kind: sourceKind, assetClass: symInfo.assetClass, providerLabel }),
+        statusDetail,
+        connectionState,
+        feedHealth,
+        fillsPaused,
+        fillsPausedReason,
+        targetDelayMs: delayPolicy.targetDelayMs,
+        providerNativeDelayMs: delayPolicy.providerNativeDelayMs,
+        effectiveDelayMs: delayPolicy.effectiveDelayMs,
+        additionalDelayMs: delayPolicy.additionalDelayMs,
+        honorsLongerProviderDelay: delayPolicy.honorsLongerProviderDelay,
+        nowMs: lastNowMs,
+        cutoffMs,
+        cutoffUtc: iso(cutoffMs),
+        asOfMs,
+        asOfUtc: iso(asOfMs),
+        actualLagMs,
+        actualLagSec: actualLagMs !== null ? Number((actualLagMs / 1000).toFixed(1)) : null,
+        bufferedTickCount: pendingTicks.length,
+        droppedFutureSeedBars,
+        rejectedSyntheticTicks,
+        pausedFillAttempts,
+        rightsNote
+      });
+    }
+
+    function getSnapshot() {
+      const px = lastPrice();
+      const un = unrealizedAt(px);
+      const snap = risk.snapshot();
+      const daily = risk.dailyRiskState();
+      return {
+        status: getStatus(),
+        bars: allBars(),
+        completedBars: completedBars(),
+        activeBar: candleState.active ? { ...candleState.active } : null,
+        lastPrice: px,
+        evaluation,
+        signals: signals.slice(),
+        ledger: {
+          startingBalance,
+          balance,
+          realizedPnl: Math.round((balance - startingBalance) * 1e8) / 1e8,
+          unrealizedPnl: Math.round(un * 1e8) / 1e8,
+          equity: Math.round((balance + un) * 1e8) / 1e8,
+          position: position ? { ...position } : null,
+          trades: trades.slice(),
+          riskSnapshot: snap,
+          dailyRisk: daily,
+          drawdownLocked: snap.markedToMarketDrawdownPct >= drawdownLockPct
+        }
+      };
+    }
+
+    function reset() {
+      candleState = Feed.createCandleState({ bars: [], timeframe: tfInfo.id, maxBars, allCompleted: true });
+      pendingTicks = [];
+      tickSeq = 0;
+      connectionState = 'disconnected';
+      statusDetail = 'Session reset.';
+      lastReceivedWallMs = null;
+      lastReleasedExchangeMs = null;
+      hasReleasedLiveTick = false;
+      lastNowMs = null;
+      cutoffMs = null;
+      feedHealth = 'disconnected';
+      fillsPaused = true;
+      fillsPausedReason = 'Feed disconnected — simulated fills paused.';
+      evaluation = null;
+      signals = [];
+      lastEvalCompleted = -1;
+      lastAutoSignalBarIndex = -1;
+      pendingAutoOrder = null;
+      balance = startingBalance;
+      risk = Risk.createRiskTracker({ startingBalance, dailyLossLimit });
+      position = null;
+      trades = [];
+      lastMarkMs = 0;
+      droppedFutureSeedBars = 0;
+      rejectedSyntheticTicks = 0;
+      pausedFillAttempts = 0;
+    }
+
+    function destroy() {
+      reset();
+      destroyed = true;
+    }
+
+    return {
+      sessionId,
+      seedHistory,
+      setConnectionStatus,
+      ingestTick,
+      heartbeat,
+      advanceClock,
+      openPaperOrder,
+      closePaperOrder,
+      setThreshold,
+      getStatus,
+      getSnapshot,
+      exportAccountState,
+      reset,
+      destroy
+    };
+  }
+
+  const ACCOUNT_BUCKETS = Object.freeze(['market', 'simulated-demo']);
+  const cloneAccount = a => (a === null || a === undefined) ? null : JSON.parse(JSON.stringify(a));
+
+  /**
+   * In-memory store holding TWO strictly separate paper accounts:
+   *   - 'market'         : real delayed-cutoff Market (Paper) sessions (e.g. BTC-USD via Coinbase)
+   *   - 'simulated-demo' : explicit Simulated Demo Stream sessions (e.g. SPY / ES without a live feed)
+   * Each bucket keeps its own balance, realized losses, drawdown, and risk locks. Offline Replay
+   * never touches this store.
+   */
+  function createPaperAccountStore() {
+    const buckets = { market: null, 'simulated-demo': null };
+    function check(bucket) {
+      if (!ACCOUNT_BUCKETS.includes(bucket)) throw Error("account bucket must be 'market' or 'simulated-demo'.");
+    }
+    return {
+      save(bucket, accountState) {
+        check(bucket);
+        if (accountState === null || accountState === undefined) return;
+        if (accountState.sessionMode !== bucket) {
+          throw Error('Refusing to store a ' + accountState.sessionMode + ' account in the ' + bucket + ' bucket.');
+        }
+        buckets[bucket] = cloneAccount(accountState);
+      },
+      load(bucket) {
+        check(bucket);
+        return cloneAccount(buckets[bucket]);
+      },
+      has(bucket) {
+        check(bucket);
+        return buckets[bucket] !== null;
+      }
+    };
+  }
+
+  return { createDelayedMarketSession, createPaperAccountStore, ACCOUNT_BUCKETS, SIZE_STEP };
+})();
+if (typeof module !== 'undefined') module.exports = Tr001DelayedSession;
+if (typeof globalThis !== 'undefined') globalThis.Tr001DelayedSession = Tr001DelayedSession;

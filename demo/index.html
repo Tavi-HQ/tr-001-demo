@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Trading Studio</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="../src/threshold.js"></script><script defer src="../src/position-sizing.js"></script><script defer src="../src/risk-drawdown.js"></script><script defer src="../src/replay-ledger.js"></script><script defer src="../src/fvg-adapter.js"></script><script defer src="../fixtures/offline-replay-sample.cjs"></script><script defer src="engine.js"></script><script defer src="app.js"></script><script defer src="../src/multi-strategy.js"></script><script defer src="../src/live-feed.js"></script><script defer src="../src/delayed-market-session.js"></script><script defer src="live-chart.js"></script><script defer src="offline-replay-ui.js"></script><script defer src="live-trading-ui.js"></script>
+</head>
+<body>
+<div class="shell">
+<div class="offline-demo-banner" id="top-mode-banner" role="note">PAPER / DEMO ONLY — NO REAL ORDERS OR BROKER EXECUTION · $5,000 Simulated Ledger</div>
+<nav aria-label="Workspace"><a href="#top" class="brand"><span aria-hidden="true">◆</span> <span id="welcome">Welcome, Christian</span></a><div><a href="#learning">Learn</a><a href="#journal">Journal</a><a href="#feedback">Feedback</a><button id="open-guide" class="secondary" type="button">App guide</button><button id="open-account" class="secondary" type="button">Demo Profiles</button></div></nav>
+<div class="account-switch" role="group" aria-label="Account mode">
+  <button id="paper-mode" type="button" aria-pressed="true" aria-controls="paper-view">Demo Account</button>
+  <button id="live-mode" type="button" aria-pressed="false" aria-controls="live-view">Live Account</button>
+</div>
+<section class="panel live-view" id="live-view" aria-labelledby="live-title" hidden>
+  <h1 id="live-title">Live account</h1>
+  <p>Broker connections are planned. Demo Account is available for practice and trade history.</p>
+  <ul><li>Charles Schwab · Planned</li><li>MetaTrader · Planned</li></ul>
+  <button id="back-to-paper" type="button">Return to Demo Account</button>
+</section>
+<div id="paper-view">
+<header id="top"><div><span class="tag">PAPER TRADING · SYNTHETIC DATA</span><h1>Trading workspace<span>.</span></h1><p>Replay chart setups and see why the strategy takes, flags, or skips a trade.</p></div></header>
+<main><div id="paper-access" class="panel" hidden><p>Choose a demo profile to evaluate setups and see its saved journal.</p><button id="paper-sign-in" type="button">Sign In</button></div>
+<div class="chart-mode-toggle account-switch" role="group" aria-label="Chart data mode">
+  <button id="mode-live" type="button" aria-pressed="true">Market (Paper)</button>
+  <button id="mode-replay" type="button" aria-pressed="false">Offline Replay</button>
+</div>
+<section id="live-market" class="live-market" aria-labelledby="live-market-title">
+  <div class="feed-banner" role="status" aria-live="polite">
+    <span id="feed-badge" class="feed-badge" data-kind="disconnected">Loading…</span>
+    <span id="feed-symbol" class="feed-meta"></span>
+    <span class="feed-meta">Last <strong id="feed-last">—</strong></span>
+    <span class="feed-meta">As-of <strong id="feed-asof">—</strong></span>
+    <span class="feed-meta">Actual lag <strong id="feed-lag">—</strong></span>
+    <span id="feed-health" class="feed-health" data-health="disconnected">Fills paused</span>
+    <span id="feed-multiplier" class="feed-meta"></span>
+    <span class="paper-only-pill">100% PAPER / DEMO ONLY · $5,000 simulated ledger · no real orders</span>
+  </div>
+  <div id="fills-paused-banner" class="fills-paused-banner" role="alert" hidden></div>
+  <div id="simulated-demo-banner" class="simulated-demo-banner" role="status" hidden>SIMULATED DEMO STREAM — connect Schwab Trader API or licensed feed for live data · $5,000 Paper Only. Prices on this chart are generated for practice, not live market data.</div>
+  <p id="feed-rights-note" class="muted feed-rights-note">Delayed Market (Paper) target: 20s behind exchange time (or longer native provider delay without double-delay). Synthetic data is isolated to Offline Replay with no silent substitution. Confirm provider data rights before external use.</p>
+  <div class="live-grid">
+    <section class="panel live-chart-panel" aria-labelledby="live-market-title">
+      <div class="section-head">
+        <div><h2 id="live-market-title">Market (Paper) delayed chart</h2><p>Multi-method AI trade quality: Fair Value Gap + trend/structure + momentum + liquidity/volume + volatility/R:R.</p></div>
+        <div class="chart-tabs" role="tablist" aria-label="Chart view">
+          <button id="tab-ai" type="button" role="tab" aria-selected="true" aria-controls="ai-chart-view">AI Strategy Chart</button>
+          <button id="tab-tv" type="button" role="tab" aria-selected="false" aria-controls="tv-chart-view">TradingView Live Chart</button>
+        </div>
+      </div>
+      <div class="live-controls controls">
+        <label>Asset class <select id="live-asset"><option value="crypto">Crypto</option><option value="stocks">Stocks</option><option value="forex">Forex</option><option value="futures">E-mini Futures</option></select></label>
+        <label>Symbol <select id="live-symbol"></select></label>
+        <label>Timeframe <select id="live-timeframe"><option>1m</option><option>5m</option><option>15m</option><option>1h</option></select></label>
+        <label>Threshold (50–85) <input id="live-threshold" type="number" min="50" max="85" step="1" value="70"></label>
+      </div>
+      <div id="ai-chart-view" role="tabpanel" aria-labelledby="tab-ai">
+        <canvas id="live-chart" role="img" aria-label="Live candlestick chart with multi-method strategy overlays"></canvas>
+        <div class="controls chart-tools-row">
+          <button id="chart-zoom-in" class="secondary" type="button">Zoom in</button>
+          <button id="chart-zoom-out" class="secondary" type="button">Zoom out</button>
+          <button id="chart-follow" class="secondary" type="button">Follow latest</button>
+          <span class="muted">Scroll to zoom · drag to pan · double-click to follow · hover for OHLCV</span>
+        </div>
+        <div class="legend"><span class="fvg-bull-key">■ Bullish FVG</span><span class="fvg-bear-key">■ Bearish FVG</span><span class="ema9-key">━ EMA 9</span><span class="trend-key">━ EMA 21</span><span class="ema50-key">━ EMA 50</span><span class="range-key">┄ Liquidity BSL/SSL</span><span class="drawing-key">┄ Entry</span><span class="exit-key">┄ Stop / target</span></div>
+      </div>
+      <div id="tv-chart-view" role="tabpanel" aria-labelledby="tab-tv" hidden>
+        <p class="muted tv-note">TradingView's external free widget is view-only and carries TradingView's own exchange timing (not connected to the 20s-delayed cutoff or $5,000 paper ledger); the AI Strategy Chart tab runs the unified delayed-cutoff multi-method engine and paper overlays.</p>
+        <p class="muted tv-note" id="tv-futures-note" hidden>Note: TradingView's free embedded widget currently shows "This symbol isn't available here" for CME E-mini futures (ES, NQ) because of exchange data restrictions; use the AI Strategy Chart tab for ES/NQ, or open the symbol on TradingView via the link below.</p>
+        <div id="tv-widget" class="tv-widget"></div>
+        <p class="tv-attribution-line"><a id="tv-attribution" href="https://www.tradingview.com/" target="_blank" rel="noopener nofollow">Chart by TradingView</a> · <span id="tv-status" class="muted"></span></p>
+      </div>
+    </section>
+    <aside class="panel signals-panel" aria-labelledby="signals-title">
+      <details class="signals-details" open>
+        <summary><span id="signals-title">Signals</span> <span class="sig-count" id="signals-count">0</span></summary>
+        <p class="muted signals-note">Multi-method signals on completed bars. Click a signal to highlight it on the chart — clicking never places an order.</p>
+        <ul id="signals-list" class="signals-list"></ul>
+        <div id="signal-actions" class="signal-actions" hidden>
+          <p id="selected-signal-text" class="muted"></p>
+          <div class="controls"><button id="paper-order-signal" type="button">Place paper order (manual)</button><button id="clear-selection" class="secondary" type="button">Clear highlight</button></div>
+        </div>
+      </details>
+    </aside>
+  </div>
+  <div class="live-grid lower">
+    <section class="panel" aria-labelledby="methods-title">
+      <h2 id="methods-title">Multi-method trade quality</h2>
+      <p id="composite-summary" class="composite-summary" role="status">Waiting for market data…</p>
+      <ul id="method-breakdown" class="method-breakdown"></ul>
+      <p class="muted">Scores are illustrative rule-based quality measures, not win probabilities. Paper execution only.</p>
+    </section>
+    <section class="panel" aria-labelledby="paper-ledger-title">
+      <h2 id="paper-ledger-title">$5,000 paper ledger</h2>
+      <dl class="ledger-grid">
+        <div><dt>Balance</dt><dd id="lm-balance">$5,000.00</dd></div>
+        <div><dt>Unrealized P&amp;L</dt><dd id="lm-unreal">$0.00</dd></div>
+        <div><dt>Realized P&amp;L</dt><dd id="lm-real">$0.00</dd></div>
+        <div><dt>MTM drawdown</dt><dd id="lm-dd">$0.00 (0.00%)</dd></div>
+        <div><dt>Risk locks</dt><dd id="lm-locks">—</dd></div>
+        <div><dt>Position</dt><dd id="lm-position">Flat</dd></div>
+      </dl>
+      <div class="controls">
+        <button id="paper-long" type="button">Paper Buy (Long)</button>
+        <button id="paper-short" type="button">Paper Sell (Short)</button>
+        <button id="paper-close" class="secondary" type="button" disabled>Close paper position</button>
+      </div>
+      <p id="paper-status" class="muted" role="status">Manual paper orders only · 1% risk sizing · simulated fills at last price.</p>
+      <div class="table-scroll"><table class="lm-table"><thead><tr><th>Symbol</th><th>Side</th><th>Size</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Reason</th></tr></thead><tbody id="lm-trades"></tbody></table></div>
+    </section>
+  </div>
+</section>
+<div class="workspace">
+<section class="panel" aria-labelledby="chart-title">
+<div class="section-head"><div><h2 id="chart-title">Setup replay</h2><p>Simulated prices and fills</p></div><label>Scenario <select id="scenario"></select></label></div>
+<form id="instrument-form" class="instrument-picker">
+  <label for="instrument-select">Instrument</label>
+  <select id="instrument-select"></select>
+  <label id="custom-symbol-label" for="custom-symbol" hidden>Custom symbol</label>
+  <input id="custom-symbol" maxlength="24" placeholder="e.g. DOGE/USD" hidden>
+  <button id="apply-symbol" class="secondary" type="submit" hidden>Load symbol</button>
+  <p id="instrument-status" class="muted" role="status"></p>
+</form>
+<canvas id="chart" aria-label="Simulated candlestick chart with strategy overlays and optional manual annotations" role="img"></canvas>
+<div class="legend"><span>■ Fair value gap</span><span>┄ Fibonacci</span><span class="trend-key">━ Moving average</span><span class="range-key">┄ Prior range</span><span class="drawing-key">━ Your drawing</span><span class="exit-key">┄ Stop / target</span></div>
+<details id="chart-tools"><summary>Chart tools</summary>
+  <div class="controls"><label><input id="show-overlays" type="checkbox" checked> Show moving average and prior range</label></div>
+  <form id="drawing-form">
+    <div class="controls drawing-toolbar">
+      <label>Drawing tool <select id="drawing-type">
+        <optgroup label="Lines"><option value="level">Horizontal level</option><option value="line">Trendline</option><option value="ray">Ray</option><option value="horizontal-ray">Horizontal ray</option><option value="vertical">Vertical line</option><option value="channel">Parallel channel</option></optgroup>
+        <optgroup label="Shapes"><option value="rectangle">Rectangle</option><option value="triangle">Triangle</option><option value="ellipse">Ellipse</option></optgroup>
+        <optgroup label="Measure and annotate"><option value="fib">Fibonacci retracement</option><option value="range">Price and candle range</option><option value="arrow">Arrow</option><option value="note">Text note</option></optgroup>
+      </select></label>
+      <button type="button" id="draw-on-chart" class="secondary" aria-pressed="false">Draw on chart</button>
+      <button type="button" id="undo-drawing" class="secondary" disabled>Undo drawing</button>
+    </div>
+    <label id="drawing-note-field" hidden>Note <input id="drawing-note" maxlength="36" placeholder="Add a short note"></label>
+    <details id="precise-drawing"><summary>Enter exact coordinates</summary>
+      <div class="drawing-fields">
+        <label>First price <input id="start-price" type="number" step="any"></label>
+        <label>First candle <input id="start-candle" type="number" min="1" value="1" step="1"></label>
+        <label>Second candle <input id="end-candle" type="number" min="1" step="1"></label>
+        <label>Second price <input id="end-price" type="number" step="any"></label>
+        <label>Third candle <input id="third-candle" type="number" min="1" value="3" step="1"></label>
+        <label>Third price <input id="third-price" type="number" step="any"></label>
+      </div>
+      <div class="controls"><button type="submit">Add drawing</button></div>
+    </details>
+  </form>
+  <p id="drawing-status" class="muted" role="status"></p>
+  <ul id="drawing-list"></ul>
+</details>
+<div class="controls simulated-news">
+  <label for="news-mode">Simulated News Context</label>
+  <select id="news-mode" aria-describedby="news-mode-help">
+    <option value="respect">Use replay news</option>
+    <option value="chart">No scheduled event</option>
+    <option value="event">High-impact release due soon</option>
+  </select>
+  <p id="news-mode-help" class="muted"></p>
+</div>
+<div class="controls"><label><input id="auto" type="checkbox"> Auto paper orders</label><label>Setup threshold <input id="threshold" type="number" min="50" max="85" step="1" value="70"></label><button id="run">Evaluate setup</button></div>
+</section>
+<div class="decision-stack"><section class="panel decision" aria-labelledby="decision-title">
+<h2 id="decision-title">Decision</h2><p id="headline" role="status">Choose a scenario and evaluate it.</p>
+<div id="details" hidden><p id="score"></p><ul id="reasons"></ul><p id="prices"></p><p id="exit-plan"></p><p class="muted">The setup score uses illustrative rules. It does not estimate win probability.</p></div>
+<fieldset id="custom-exits">
+  <legend>Edit exit levels</legend>
+  <p class="muted">Enter a price to override the strategy level. Blank fields use the strategy defaults. For automatic paper orders, set overrides before evaluating.</p>
+  <div class="exit-fields">
+    <label>Stop-loss <input id="custom-stop" type="number" min="0.01" step="any" placeholder="Strategy default" aria-describedby="exit-status"></label>
+    <label>Take-profit <input id="custom-target" type="number" min="0.01" step="any" placeholder="Strategy default" aria-describedby="exit-status"></label>
+  </div>
+  <p id="exit-status" role="status"></p>
+</fieldset>
+<div id="review-actions" class="controls" hidden><button id="accept">Place paper order</button><button id="decline" class="secondary">Decline</button></div>
+</section>
+<aside class="panel market-news" aria-labelledby="news-title">
+  <div class="section-head"><h2 id="news-title">Market news</h2><span class="news-badge">Paper replay</span></div>
+  <p class="muted">Sample headlines and scheduled events for manual traders.</p>
+  <div id="news-items"></div>
+</aside></div>
+</div>
+
+<section id="offline-replay" class="panel offline-replay-panel" aria-labelledby="offline-replay-title">
+  <div class="section-head">
+    <div>
+      <h2 id="offline-replay-title">$5,000 Offline Multi-Bar Replay &amp; Risk Ledger</h2>
+      <p class="muted">Synthetic local OHLC dataset · Completed-bar FVG adapter · Next-bar-open fills · Stop-first tie-break · Zero live market data or real orders</p>
+    </div>
+    <span class="news-badge">OFFLINE_SIMULATION</span>
+  </div>
+  <form id="replay-config-form" class="replay-controls">
+    <label>Starting balance ($) <input id="replay-balance" type="number" min="100" step="100" value="5000"></label>
+    <label>Risk / trade (%) <input id="replay-risk-pct" type="number" min="0.1" max="20" step="0.1" value="1"></label>
+    <label>Daily loss limit ($) <input id="replay-daily-limit" type="number" min="5" step="5" value="45"></label>
+    <label>Threshold (50–85) <input id="replay-threshold" type="number" min="50" max="85" step="1" value="70"></label>
+    <label>Slippage ($) <input id="replay-slippage" type="number" min="0" step="0.05" value="0.10"></label>
+    <label>Comm / unit ($) <input id="replay-comm-unit" type="number" min="0" step="0.05" value="0.25"></label>
+    <label>Flat comm ($) <input id="replay-comm-flat" type="number" min="0" step="0.25" value="1.00"></label>
+    <label class="replay-check"><input id="replay-auto" type="checkbox"> Auto paper orders (opt-in)</label>
+    <button id="replay-run" type="submit">Run $5,000 Offline Replay</button>
+  </form>
+  <p id="replay-status" class="muted" role="status">Configure parameters and click Run $5,000 Offline Replay. Automation is OFF by default.</p>
+  <div id="replay-metrics" class="replay-metrics" hidden>
+    <div class="metric-card"><span class="metric-label">Ending Balance</span><strong id="m-ending">—</strong></div>
+    <div class="metric-card"><span class="metric-label">Net Realized P&amp;L</span><strong id="m-net-pnl">—</strong></div>
+    <div class="metric-card"><span class="metric-label">Closed-Trade Max DD</span><strong id="m-closed-dd">—</strong></div>
+    <div class="metric-card"><span class="metric-label">Marked-to-Market Max DD</span><strong id="m-mtm-dd">—</strong></div>
+    <div class="metric-card"><span class="metric-label">Trades / Fills</span><strong id="m-trades">—</strong></div>
+    <div class="metric-card"><span class="metric-label">Daily Loss Lock Events</span><strong id="m-locks">—</strong></div>
+  </div>
+  <div id="replay-tables" class="replay-tables" hidden>
+    <div>
+      <h3>Simulated Fills</h3>
+      <div class="table-wrap"><table class="replay-table"><thead><tr><th>#</th><th>Time (UTC)</th><th>Kind</th><th>Dir</th><th>Size</th><th>Ref</th><th>Fill</th><th>Costs</th><th>Net P&amp;L</th><th>Reason</th></tr></thead><tbody id="replay-fills-body"></tbody></table></div>
+    </div>
+    <div>
+      <h3>Signal &amp; Risk Decisions</h3>
+      <div class="table-wrap"><table class="replay-table"><thead><tr><th>Time (UTC)</th><th>Event / Decision</th><th>Score / Thresh</th><th>Dir</th><th>Stop / Target</th></tr></thead><tbody id="replay-decisions-body"></tbody></table></div>
+    </div>
+  </div>
+</section>
+
+<div class="workspace bottom">
+<section id="learning" class="panel"><h2>Learn the strategy</h2>
+<details open><summary>Fair value gaps</summary><p>Compare the first and third candles in a three-candle sequence. In a bullish example, the third candle’s low sits above the first candle’s high. In a bearish example, the third candle’s high sits below the first candle’s low. The shaded range marks the distance between them.</p></details>
+<details><summary>Trend and prior range</summary><p>The moving average smooths the most recent three closes. The high and low of the earlier candles mark the prior range. A close on the setup side of the average adds five points. Use your own lines to compare levels without changing the simulator rules.</p></details>
+<details><summary>Stop-loss and take-profit</summary><p>The replay sets a stop beyond the far edge of the gap and a target two times the planned risk from entry. It checks each subsequent sample price in order. A stop can fill beyond the planned price when prices jump.</p></details>
+<details><summary>Fibonacci levels</summary><p>The replay plots three retracement levels from the sample range. In this prototype, overlap with the gap adds points to the setup score. Use the replay scenarios to see how gap behavior affects the decision.</p></details>
+</section>
+<section id="journal" class="panel"><h2>Demo Journal</h2><p class="muted">Simulated fills, exits, and decisions saved in this browser when local storage is available.</p><ol id="entries"></ol></section>
+</div>
+<section class="panel feedback" id="feedback"><h2>Product feedback</h2>
+<p class="muted">Reports stay in this browser. Repeated matching reports are flagged for review.</p>
+<form id="feedback-form">
+<label for="feedback-area">Area</label><select id="feedback-area"><option>Chart</option><option>News context</option><option>Paper orders</option><option>Trade history</option><option>Learning</option><option>Other</option></select>
+<label for="feedback-text">What went wrong or could improve?</label><textarea id="feedback-text" required minlength="5" maxlength="500" rows="3"></textarea>
+<button type="submit">Save feedback</button>
+</form>
+<p id="feedback-status" role="status"></p><ul id="feedback-list"></ul>
+</section>
+<section class="panel connections"><h2>Broker connections</h2><p>Charles Schwab and MetaTrader connections are planned. This workspace uses a built-in paper simulator.</p></section>
+</main>
+</div>
+</div>
+<dialog id="guide" aria-labelledby="guide-title">
+  <div class="guide-header"><p id="guide-progress" class="muted"></p><button id="skip-guide" class="secondary" type="button">Close guide</button></div>
+  <h2 id="guide-title"></h2>
+  <p id="guide-copy"></p>
+  <div class="guide-actions">
+    <button id="guide-back" class="secondary" type="button">Back</button>
+    <button id="guide-show" class="secondary" type="button">Show section</button>
+    <button id="guide-next" type="button">Next</button>
+  </div>
+</dialog>
+<dialog id="account-dialog" aria-labelledby="account-title">
+  <div class="guide-header"><h2 id="account-title">Demo Profiles</h2><button id="close-account" class="secondary" type="button">Close</button></div>
+  <p class="muted">Demo profiles and demo history are stored in this browser. Anyone with access to this browser can choose a profile.</p>
+  <div class="account-switch" role="group" aria-label="Profile action">
+    <button id="sign-in-tab" type="button" aria-pressed="true" aria-controls="sign-in-form">Sign In</button>
+    <button id="sign-up-tab" type="button" aria-pressed="false" aria-controls="sign-up-form">Sign Up</button>
+  </div>
+  <form id="sign-in-form" class="profile-form">
+    <label for="saved-profile">Saved demo profile</label><select id="saved-profile" required></select>
+    <button type="submit">Sign In</button>
+  </form>
+  <form id="sign-up-form" class="profile-form" hidden>
+    <label for="profile-name">Display name</label><input id="profile-name" required maxlength="40" autocomplete="off">
+    <button type="submit">Create demo profile</button>
+  </form>
+  <p id="account-status" role="status"></p>
+  <div class="account-footer">
+    <p class="muted">Face ID and passkey sign-in are planned for authenticated accounts.</p>
+    <button id="sign-out" class="secondary" type="button">Sign Out</button>
+  </div>
+</dialog>
+</body>
+</html>
