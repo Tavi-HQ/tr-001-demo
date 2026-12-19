@@ -531,7 +531,8 @@ const guideSteps = [
   {title:'Read and mark the chart', copy:'Fair value gaps and strategy overlays appear on the chart. Expand Chart tools to draw lines, shapes, and notes or measure a range.', section:'chart-tools'},
   {title:'Review news and automation', copy:'Use Simulated News Context to control whether a scheduled release pauses automation. Market News shows the selected replay headlines.', section:'news-mode'},
   {title:'Make a decision', copy:'Decision explains the setup score and exit plan. Edit stop-loss or take-profit before placing a manual paper order, or before evaluating with automation enabled.', section:'decision-title'},
-  {title:'Learn and review results', copy:'Learn the strategy explains each chart concept. The Demo Journal shows simulated decisions and outcomes. Use Feedback to record an issue in this browser.', section:'learning'}
+  {title:'Learn and review results', copy:'Learn the strategy explains each chart concept. The Demo Journal shows simulated decisions and outcomes. Use Feedback to record an issue in this browser.', section:'learning'},
+  {title:'AI & Risk Disclaimer', copy:'AI is not always 100% accurate or 100% correct, and it is not a fortune teller of any sort. Trading always carries a chance of loss — we are not responsible for any losses or trading decisions made using this platform. Always review every setup yourself before placing a trade.'}
 ];
 const guide = get('guide');
 const guideKey = 'trading-studio-guide-seen-v1';
@@ -543,6 +544,14 @@ function showGuideStep() {
   get('guide-copy').textContent = step.copy;
   get('guide-back').disabled = guideStep === 0;
   get('guide-next').textContent = guideStep === guideSteps.length - 1 ? 'Done' : 'Next';
+  get('guide-show').hidden = !step.section;
+  const dots = get('guide-dots');
+  dots.replaceChildren(...guideSteps.map((_, i) => {
+    const dot = document.createElement('span');
+    dot.className = i === guideStep ? 'guide-dot active' : 'guide-dot';
+    return dot;
+  }));
+  dots.setAttribute('aria-label', `Slide ${guideStep + 1} of ${guideSteps.length}`);
 }
 function openGuide() {
   guideStep = 0;

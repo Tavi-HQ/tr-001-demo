@@ -229,3 +229,6 @@ button:disabled{opacity:.5;cursor:default}
 .feed-badge[data-kind=simulated-demo]{border-color:#e0a33a;color:#ffe7b8;background:#33260f}
 .feed-health[data-health=simulated-demo]{border-color:#e0a33a;color:#ffe7b8}
 .simulated-demo-banner{padding:.6rem .9rem;border:2px solid #e0a33a;border-radius:12px;background:#33260f;color:#ffe7b8;font-size:.86rem;font-weight:700}
+.guide-dots{display:flex;gap:.45rem;justify-content:center;margin-top:1.1rem}
+.guide-dot{width:9px;height:9px;border-radius:50%;background:#5a4d5e;transition:background .15s,transform .15s}
+.guide-dot.active{background:#e0a98f;transform:scale(1.25)}
