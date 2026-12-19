@@ -90,9 +90,49 @@ const Tr001DelayedSession = (() => {
 
     let balance = startingBalance;
     let risk = Risk.createRiskTracker({ startingBalance, dailyLossLimit });
-    let position = null;
+    let openPositions = [];
+    let nextPositionSeq = 1;
     let trades = [];
     let lastMarkMs = 0;
+
+    function latestPosition() {
+      return openPositions.length ? openPositions[openPositions.length - 1] : null;
+    }
+
+    function positionNotional(p) {
+      if (finite(p.notionalUsd) && p.notionalUsd > 0) return p.notionalUsd;
+      return Math.round(p.size * p.entry * p.multiplier * 1e8) / 1e8;
+    }
+
+    function allocatedNotional() {
+      let sum = 0;
+      for (const p of openPositions) sum += positionNotional(p);
+      return Math.round(sum * 1e8) / 1e8;
+    }
+
+    function availableBalance() {
+      return Math.max(0, Math.round((balance - allocatedNotional()) * 1e8) / 1e8);
+    }
+
+    function positionUnrealizedAt(p, px) {
+      if (!p || px === null || p.symbol !== symInfo.symbol) return 0;
+      return (px - p.entry) * (p.direction === 'Long' ? 1 : -1) * p.size * p.multiplier;
+    }
+
+    function enrichPosition(p, px) {
+      const notional = positionNotional(p);
+      const un = Math.round(positionUnrealizedAt(p, px) * 1e8) / 1e8;
+      const pct = notional > 0 ? Math.round((un / notional) * 10000) / 100 : 0;
+      return {
+        ...p,
+        side: p.direction,
+        entryPrice: p.entry,
+        qty: p.size,
+        notional,
+        unrealizedPnl: un,
+        unrealizedPct: pct
+      };
+    }
 
     let droppedFutureSeedBars = 0;
     let rejectedSyntheticTicks = 0;
@@ -104,14 +144,17 @@ const Tr001DelayedSession = (() => {
     // trade history, open position) can be exported and handed to the next session of the SAME
     // account bucket ('market' or 'simulated-demo'). Buckets never mix.
     function exportAccountState() {
+      const latest = latestPosition();
       return {
-        version: 1,
+        version: 2,
         sessionMode,
         startingBalance,
         dailyLossLimit,
         drawdownLockPct,
         balance,
-        position: position ? { ...position } : null,
+        position: latest ? { ...latest } : null,
+        openPositions: openPositions.map(p => ({ ...p })),
+        nextPositionSeq,
         trades: trades.map(t => ({ ...t })),
         lastMarkMs,
         riskState: risk.exportState()
@@ -128,7 +171,24 @@ const Tr001DelayedSession = (() => {
       if (!Array.isArray(acct.trades)) throw Error('accountState.trades must be an array.');
       risk.importState(acct.riskState);
       balance = acct.balance;
-      position = acct.position ? { ...acct.position } : null;
+      if (Array.isArray(acct.openPositions)) {
+        openPositions = acct.openPositions.map((p, i) => ({
+          ...p,
+          id: p.id || ('pos-' + (i + 1)),
+          num: finite(p.num) ? p.num : (i + 1)
+        }));
+      } else if (acct.position) {
+        openPositions = [{
+          ...acct.position,
+          id: acct.position.id || 'pos-1',
+          num: finite(acct.position.num) ? acct.position.num : 1
+        }];
+      } else {
+        openPositions = [];
+      }
+      nextPositionSeq = finite(acct.nextPositionSeq) && acct.nextPositionSeq > openPositions.length
+        ? acct.nextPositionSeq
+        : (openPositions.reduce((m, p) => Math.max(m, finite(p.num) ? p.num : 0), 0) + 1);
       trades = acct.trades.map(t => ({ ...t }));
       lastMarkMs = finite(acct.lastMarkMs) ? acct.lastMarkMs : 0;
     }
@@ -143,8 +203,10 @@ const Tr001DelayedSession = (() => {
     }
 
     function unrealizedAt(px) {
-      if (!position || px === null || position.symbol !== symInfo.symbol) return 0;
-      return (px - position.entry) * (position.direction === 'Long' ? 1 : -1) * position.size * position.multiplier;
+      if (!openPositions.length || px === null) return 0;
+      let total = 0;
+      for (const p of openPositions) total += positionUnrealizedAt(p, px);
+      return total;
     }
 
     function gatedLedgerTs(eventMs) {
@@ -237,7 +299,7 @@ const Tr001DelayedSession = (() => {
 
       if (autoExecute && evaluation && evaluation.passed && evaluation.plan && evaluation.barIndex > lastAutoSignalBarIndex) {
         lastAutoSignalBarIndex = evaluation.barIndex;
-        if (!position) {
+        if (!openPositions.length) {
           pendingAutoOrder = {
             direction: evaluation.direction,
             stop: evaluation.plan.stop,
@@ -266,7 +328,6 @@ const Tr001DelayedSession = (() => {
     }
 
     function openInternal(direction, stop, target, sourceLabel, fillPrice, eventMs, amountUsd) {
-      if (position) return { ok: false, code: 'POSITION_OPEN', reason: 'A paper position is already open. Close it first.' };
       if (!finite(fillPrice) || fillPrice <= 0) return { ok: false, code: 'NO_PRICE', reason: 'No released price available yet.' };
       const ts = gatedLedgerTs(eventMs);
       const gate = risk.canOpenNewEntry(ts);
@@ -279,13 +340,13 @@ const Tr001DelayedSession = (() => {
       if (![stop, target].every(v => finite(v) && v > 0) || !bracket) {
         return { ok: false, code: 'INVALID_BRACKET', reason: 'Current released price is outside the stop/target bracket.' };
       }
+      const avail = availableBalance();
       let size, riskAtStop, notionalUsd = null;
       if (amountUsd !== undefined && amountUsd !== null) {
         // User-chosen dollar amount (notional exposure): qty = amount / (price * multiplier), floored to size step.
         const amt = typeof amountUsd === 'string' && amountUsd.trim() !== '' ? Number(amountUsd) : amountUsd;
         if (!finite(amt) || amt <= 0) return { ok: false, code: 'INVALID_AMOUNT', reason: 'Enter a dollar amount greater than $0.' };
-        const equity = balance;
-        if (amt > equity + 1e-9) return { ok: false, code: 'AMOUNT_EXCEEDS_BALANCE', reason: 'Amount $' + amt.toFixed(2) + ' is more than your available paper balance of $' + equity.toFixed(2) + '.' };
+        if (amt > avail + 1e-9) return { ok: false, code: 'AMOUNT_EXCEEDS_BALANCE', reason: 'Amount $' + amt.toFixed(2) + ' is more than your available paper balance of $' + avail.toFixed(2) + '.' };
         // Dollar-amount orders use a fine step for futures so typical amounts ($250-$5,000) can size a
         // fractional paper contract (0.01 ES is ~ $4,000+ notional; 0.01 NQ exceeds the $5,000 balance).
         const step = symInfo.assetClass === 'futures' ? 0.000001 : SIZE_STEP[symInfo.assetClass];
@@ -298,54 +359,115 @@ const Tr001DelayedSession = (() => {
         riskAtStop = Math.round(Math.abs(fillPrice - stop) * size * symInfo.multiplier * 1e8) / 1e8;
       } else {
         const sizing = Sizing.sizePosition({
-          accountEquity: balance, riskFraction, entry: fillPrice, stop, direction,
+          accountEquity: avail > 0 ? avail : balance, riskFraction, entry: fillPrice, stop, direction,
           instrumentMultiplier: symInfo.multiplier, sizeStep: SIZE_STEP[symInfo.assetClass]
         });
         if (!sizing.ok) return { ok: false, code: 'SIZING_REJECTED', reason: 'Sizing rejected: ' + sizing.errors.map(e => e.code).join(', ') };
         size = sizing.size;
+        const legacyNotional = Math.round(size * fillPrice * symInfo.multiplier * 1e8) / 1e8;
+        if (openPositions.length > 0 && legacyNotional > avail + 1e-9) {
+          return { ok: false, code: 'AMOUNT_EXCEEDS_BALANCE', reason: 'Order notional $' + legacyNotional.toFixed(2) + ' exceeds available paper buying power of $' + avail.toFixed(2) + '.' };
+        }
         riskAtStop = sizing.riskAtStop;
       }
-      position = {
+      const num = nextPositionSeq++;
+      const pos = {
+        id: 'pos-' + num,
+        num,
         symbol: symInfo.symbol,
         direction,
+        side: direction,
         entry: fillPrice,
+        entryPrice: fillPrice,
         stop,
         target,
         size,
+        qty: size,
         multiplier: symInfo.multiplier,
         riskAtStop,
         notionalUsd,
+        notional: notionalUsd,
         openedAt: ts,
         openedCutoffUtc: iso(cutoffMs),
         source: sourceLabel
       };
+      openPositions.push(pos);
       markLedger(eventMs, fillPrice);
-      return { ok: true, position: { ...position } };
+      return { ok: true, position: enrichPosition(pos, fillPrice) };
     }
 
-    function closeInternal(exitPrice, reason, eventMs) {
-      if (!position) return { ok: false, code: 'NO_POSITION', reason: 'No open paper position.' };
-      const p = position;
+    function closeInternal(exitPrice, reason, eventMs, positionId) {
+      if (!openPositions.length) return { ok: false, code: 'NO_POSITION', reason: 'No open paper position.' };
+      const idx = positionId !== undefined && positionId !== null
+        ? openPositions.findIndex(p => p.id === positionId)
+        : openPositions.length - 1;
+      if (idx === -1) return { ok: false, code: 'NO_POSITION', reason: 'Open position not found.' };
+      const p = openPositions[idx];
       const pnl = Math.round(((exitPrice - p.entry) * (p.direction === 'Long' ? 1 : -1) * p.size * p.multiplier) * 1e8) / 1e8;
       const ts = gatedLedgerTs(eventMs);
       risk.recordClosedTrade(ts, pnl);
       balance = Math.round((balance + pnl) * 1e8) / 1e8;
       const trade = { ...p, exit: exitPrice, pnl, reason, closedAt: ts, closedCutoffUtc: iso(cutoffMs) };
       trades.unshift(trade);
-      position = null;
+      openPositions.splice(idx, 1);
       return { ok: true, trade };
     }
 
     function checkExitsAt(price, eventMs) {
-      if (!position || position.symbol !== symInfo.symbol || fillsPaused) return null;
-      if (position.direction === 'Long') {
-        if (price <= position.stop) return closeInternal(position.stop, 'Stop-loss triggered', eventMs);
-        if (price >= position.target) return closeInternal(position.target, 'Take-profit reached', eventMs);
-      } else {
-        if (price >= position.stop) return closeInternal(position.stop, 'Stop-loss triggered', eventMs);
-        if (price <= position.target) return closeInternal(position.target, 'Take-profit reached', eventMs);
+      if (!openPositions.length || fillsPaused) return [];
+      const closed = [];
+      const snapshot = openPositions.slice();
+      for (const p of snapshot) {
+        if (p.symbol !== symInfo.symbol) continue;
+        if (p.direction === 'Long') {
+          if (price <= p.stop) { closed.push(closeInternal(p.stop, 'Stop-loss triggered', eventMs, p.id)); }
+          else if (price >= p.target) { closed.push(closeInternal(p.target, 'Take-profit reached', eventMs, p.id)); }
+        } else {
+          if (price >= p.stop) { closed.push(closeInternal(p.stop, 'Stop-loss triggered', eventMs, p.id)); }
+          else if (price <= p.target) { closed.push(closeInternal(p.target, 'Take-profit reached', eventMs, p.id)); }
+        }
       }
-      return null;
+      return closed;
+    }
+
+    function updateOpenPositionLevels({ positionId, stop, target } = {}) {
+      if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
+      if (!openPositions.length) return { ok: false, code: 'NO_POSITION', reason: 'No open paper position.' };
+      const p = positionId !== undefined && positionId !== null
+        ? openPositions.find(x => x.id === positionId)
+        : latestPosition();
+      if (!p) return { ok: false, code: 'NO_POSITION', reason: 'Open position not found.' };
+      const newStop = stop !== undefined && stop !== null ? Number(stop) : p.stop;
+      const newTarget = target !== undefined && target !== null ? Number(target) : p.target;
+      if (!finite(newStop) || newStop <= 0 || !finite(newTarget) || newTarget <= 0) {
+        return { ok: false, code: 'INVALID_LEVEL', reason: 'Stop Loss and Take Profit must be positive prices.' };
+      }
+      const refPrice = (p.symbol === symInfo.symbol && lastPrice() !== null) ? lastPrice() : p.entry;
+      if (p.direction === 'Long') {
+        if (stop !== undefined && stop !== null && newStop >= refPrice) {
+          return { ok: false, code: 'INVALID_LEVEL', reason: 'Long Stop Loss must stay below the current price.' };
+        }
+        if (target !== undefined && target !== null && newTarget <= refPrice) {
+          return { ok: false, code: 'INVALID_LEVEL', reason: 'Long Take Profit must stay above the current price.' };
+        }
+        if (!(newStop < newTarget)) {
+          return { ok: false, code: 'INVALID_LEVEL', reason: 'Long Stop Loss must be below Take Profit.' };
+        }
+      } else {
+        if (stop !== undefined && stop !== null && newStop <= refPrice) {
+          return { ok: false, code: 'INVALID_LEVEL', reason: 'Short Stop Loss must stay above the current price.' };
+        }
+        if (target !== undefined && target !== null && newTarget >= refPrice) {
+          return { ok: false, code: 'INVALID_LEVEL', reason: 'Short Take Profit must stay below the current price.' };
+        }
+        if (!(newTarget < newStop)) {
+          return { ok: false, code: 'INVALID_LEVEL', reason: 'Short Take Profit must be below Stop Loss.' };
+        }
+      }
+      p.stop = newStop;
+      p.target = newTarget;
+      p.riskAtStop = Math.round(Math.abs(p.entry - newStop) * p.size * p.multiplier * 1e8) / 1e8;
+      return { ok: true, position: enrichPosition(p, lastPrice()) };
     }
 
     function insertPendingTick(tick) {
@@ -495,7 +617,7 @@ const Tr001DelayedSession = (() => {
         }
 
         if (!fillsPaused) {
-          if (pendingAutoOrder && !position) {
+          if (pendingAutoOrder && !openPositions.length) {
             const ord = pendingAutoOrder;
             pendingAutoOrder = null;
             openInternal(ord.direction, ord.stop, ord.target, ord.sourceLabel, tick.price, tick.timeMs);
@@ -537,24 +659,40 @@ const Tr001DelayedSession = (() => {
       return res;
     }
 
-    function closePaperOrder({ reason = 'Manual close', allowReleasedPriceWhilePaused = false } = {}, nowMs = lastNowMs ?? Date.now()) {
+    function closePaperOrder({ positionId, closeAll = false, reason = 'Manual close', allowReleasedPriceWhilePaused = false } = {}, nowMs = lastNowMs ?? Date.now()) {
       if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
       if (finite(nowMs)) advanceClock(nowMs);
-      if (fillsPaused && allowReleasedPriceWhilePaused && position && pausedManualFillAllowed()) {
-        const pxr = lastPrice();
-        const evMs = lastReleasedExchangeMs !== null ? Math.min(lastReleasedExchangeMs, cutoffMs) : cutoffMs;
-        const r = closeInternal(pxr, reason, evMs);
-        if (r.ok) r.filledAtLastReleasedPrice = true;
-        return r;
-      }
+      let usedReleasedPriceWhilePaused = false;
       if (fillsPaused) {
-        pausedFillAttempts++;
-        return { ok: false, code: 'FILLS_PAUSED', reason: fillsPausedReason };
+        if (allowReleasedPriceWhilePaused && openPositions.length && pausedManualFillAllowed()) {
+          usedReleasedPriceWhilePaused = true;
+        } else {
+          pausedFillAttempts++;
+          return { ok: false, code: 'FILLS_PAUSED', reason: fillsPausedReason };
+        }
       }
       const px = lastPrice();
       if (px === null) return { ok: false, code: 'NO_PRICE', reason: 'No released price available.' };
       const eventMs = lastReleasedExchangeMs !== null ? Math.min(lastReleasedExchangeMs, cutoffMs) : cutoffMs;
-      return closeInternal(px, reason, eventMs);
+      if (closeAll) {
+        if (!openPositions.length) return { ok: false, code: 'NO_POSITION', reason: 'No open paper position.' };
+        const closedTrades = [];
+        const targets = openPositions.filter(p => p.symbol === symInfo.symbol);
+        const list = targets.length ? targets : openPositions.slice();
+        for (const p of list) {
+          const r = closeInternal(px, reason, eventMs, p.id);
+          if (r.ok) closedTrades.push(r.trade);
+        }
+        return {
+          ok: true,
+          trades: closedTrades,
+          trade: closedTrades[0] || null,
+          filledAtLastReleasedPrice: usedReleasedPriceWhilePaused
+        };
+      }
+      const res = closeInternal(px, reason, eventMs, positionId);
+      if (res.ok && usedReleasedPriceWhilePaused) res.filledAtLastReleasedPrice = true;
+      return res;
     }
 
     function setThreshold(rawThreshold) {
@@ -615,6 +753,8 @@ const Tr001DelayedSession = (() => {
       const un = unrealizedAt(px);
       const snap = risk.snapshot();
       const daily = risk.dailyRiskState();
+      const enriched = openPositions.map(p => enrichPosition(p, px));
+      const latest = enriched.length ? enriched[enriched.length - 1] : null;
       return {
         status: getStatus(),
         bars: allBars(),
@@ -626,10 +766,14 @@ const Tr001DelayedSession = (() => {
         ledger: {
           startingBalance,
           balance,
+          allocatedNotional: allocatedNotional(),
+          availableBalance: availableBalance(),
           realizedPnl: Math.round((balance - startingBalance) * 1e8) / 1e8,
           unrealizedPnl: Math.round(un * 1e8) / 1e8,
           equity: Math.round((balance + un) * 1e8) / 1e8,
-          position: position ? { ...position } : null,
+          position: latest,
+          openPosition: latest,
+          openPositions: enriched,
           trades: trades.slice(),
           riskSnapshot: snap,
           dailyRisk: daily,
@@ -660,7 +804,8 @@ const Tr001DelayedSession = (() => {
       pendingAutoOrder = null;
       balance = startingBalance;
       risk = Risk.createRiskTracker({ startingBalance, dailyLossLimit });
-      position = null;
+      openPositions = [];
+      nextPositionSeq = 1;
       trades = [];
       lastMarkMs = 0;
       droppedFutureSeedBars = 0;
@@ -682,6 +827,7 @@ const Tr001DelayedSession = (() => {
       advanceClock,
       openPaperOrder,
       closePaperOrder,
+      updateOpenPositionLevels,
       setThreshold,
       getStatus,
       getSnapshot,

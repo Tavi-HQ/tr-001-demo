@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Trading Studio</title>
 <link rel="stylesheet" href="style.css">
-<script defer src="../src/threshold.js"></script><script defer src="../src/position-sizing.js"></script><script defer src="../src/risk-drawdown.js"></script><script defer src="../src/replay-ledger.js"></script><script defer src="../src/fvg-adapter.js"></script><script defer src="../fixtures/offline-replay-sample.cjs"></script><script defer src="engine.js"></script><script defer src="app.js"></script><script defer src="../src/multi-strategy.js"></script><script defer src="../src/live-feed.js"></script><script defer src="../src/delayed-market-session.js"></script><script defer src="offline-replay-ui.js"></script><script defer src="live-trading-ui.js"></script>
+<script defer src="../src/threshold.js"></script><script defer src="../src/position-sizing.js"></script><script defer src="../src/risk-drawdown.js"></script><script defer src="../src/replay-ledger.js"></script><script defer src="../src/fvg-adapter.js"></script><script defer src="../fixtures/offline-replay-sample.cjs"></script><script defer src="engine.js"></script><script defer src="app.js"></script><script defer src="../src/multi-strategy.js"></script><script defer src="../src/live-feed.js"></script><script defer src="../src/delayed-market-session.js"></script><script defer src="vendor/lightweight-charts.standalone.production.js"></script><script defer src="tv-interactive-chart.js"></script><script defer src="offline-replay-ui.js"></script><script defer src="live-trading-ui.js"></script>
 </head>
 <body>
 <div class="shell">
@@ -53,11 +53,27 @@
         <label>Threshold (50–85) <input id="live-threshold" type="number" min="50" max="85" step="1" value="70"></label>
       </div>
       <div id="tv-chart-view">
-        <p class="muted tv-note">TradingView chart with its drawing and analysis tools on the left side toolbar. TradingView carries its own exchange timing (not connected to the $5,000 paper ledger). Signals and paper orders use the background Market (Paper) price feed shown in the status strip above.</p>
+        <p class="muted tv-note">Interactive TradingView Lightweight Charts with left-side drawing tools, live on-chart Entry bars, and draggable Take Profit (TP) &amp; Stop Loss (SL) bars synced directly to your $5,000 paper ledger.</p>
         <p class="muted tv-note" id="tv-futures-note" hidden></p>
         <div id="tv-widget" class="tv-widget"></div>
-        <p class="tv-attribution-line"><a id="tv-attribution" href="https://www.tradingview.com/" target="_blank" rel="noopener nofollow">Chart by TradingView</a> · <span id="tv-status" class="muted"></span></p>
+        <p class="tv-attribution-line"><a id="tv-attribution" href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noopener nofollow">Powered by TradingView Lightweight Charts</a> · <span id="tv-status" class="muted"></span></p>
       </div>
+      <section id="live-positions-bar" class="lp-bar" aria-labelledby="lp-title">
+        <div class="lp-header">
+          <div class="lp-title-wrap">
+            <h3 id="lp-title">Open Positions</h3>
+            <span id="lp-count" class="lp-count">0</span>
+          </div>
+          <div id="lp-pnl-pill" class="lp-pnl-pill" data-sign="flat">
+            <span id="lp-pnl-state" class="lp-pnl-state">FLAT</span>
+            <span id="lp-pnl-value" class="lp-pnl-value">$0.00 (0.00%)</span>
+          </div>
+          <button id="lp-close-all" class="lp-close-all" type="button" hidden>Close All</button>
+        </div>
+        <div id="lp-list" class="lp-list">
+          <p class="muted lp-empty">No open positions — place a trade in Quick Trade to see your live Entry, TP, and SL bars on the chart.</p>
+        </div>
+      </section>
     </section>
     <aside class="panel signals-panel" aria-labelledby="signals-title">
       <details class="signals-details" open>

@@ -77,8 +77,42 @@
     return null;
   }
 
-  // The custom AI Strategy canvas chart was removed from the UI; TradingView is the only visible chart.
-  function renderChart(snap) { /* no-op */ }
+  function ensureInteractiveChart() {
+    if (ui.chart) return ui.chart;
+    const host = $('tv-widget');
+    if (!host || !globalThis.Tr001InteractiveChart) return null;
+    ui.chart = globalThis.Tr001InteractiveChart.create(host, {
+      onUpdateLevels: ({ positionId, stop, target }) => {
+        if (!ui.session) return;
+        const res = ui.session.updateOpenPositionLevels({ positionId, stop, target });
+        if (res.ok) {
+          const p = res.position;
+          const lbl = '#' + (p.num || 1) + ' ' + p.direction + ' updated: TP ' + fmtP(p.target) + ' · SL ' + fmtP(p.stop);
+          setStatuses(lbl);
+          if ($('qt-status')) $('qt-status').dataset.kind = 'ok';
+          const s = currentSnapshot();
+          renderLivePositionsBar(s);
+          renderLedger(s);
+        }
+      },
+      onClosePosition: (positionId) => {
+        closePaper('Closed from chart', positionId);
+      }
+    });
+    return ui.chart;
+  }
+
+  function renderChart(snap) {
+    const ch = ensureInteractiveChart();
+    if (!ch || !snap) return;
+    ch.setSymbol({ symbol: ui.symbol, digits: sym().digits, timeframe: ui.timeframe });
+    ch.setData({
+      bars: snap.bars || [],
+      lastPrice: snap.lastPrice,
+      openPositions: (snap.ledger && snap.ledger.openPositions) ? snap.ledger.openPositions : [],
+      selectedSignal: ui.selected
+    });
+  }
 
   function formatLag(st) {
     if (st.actualLagSec === null) return '—';
@@ -239,8 +273,8 @@
     $('selected-signal-text').textContent = 'Selected: ' + ui.symbol + ' ' + s.direction + ' · composite ' + s.compositeScore.toFixed(1) +
       ' · entry ' + fmtP(s.entryReference) + ' / stop ' + fmtP(s.plan && s.plan.stop) + ' / target ' + fmtP(s.plan && s.plan.target) +
       '. Clicking a signal only highlights it — nothing is executed.';
-    // Kept clickable while the feed warms up; the tap itself reports clearly if it cannot fill.
-    $('paper-order-signal').disabled = !s.plan || hasPos;
+    // Kept clickable while the feed warms up and even when other positions are open.
+    $('paper-order-signal').disabled = !s.plan;
     const methods = (s.methods || []).map(m => m.name + ' ' + (m.bias || '') + ' (' + Math.round(m.score) + ')').join(', ');
     $('selected-signal-text').textContent = 'Selected: ' + ui.symbol + ' ' + s.direction + ' · composite ' + s.compositeScore.toFixed(1) + (s.passed ? ' (passes gate)' : ' (below gate)') +
       ' · entry ' + fmtP(s.entryReference) + ' / stop ' + fmtP(s.plan && s.plan.stop) + ' / target ' + fmtP(s.plan && s.plan.target) +
@@ -264,13 +298,22 @@
     $('lm-real').textContent = (L.realizedPnl >= 0 ? '+' : '') + fmtMoney(L.realizedPnl);
     $('lm-dd').textContent = fmtMoney(L.riskSnapshot.markedToMarketDrawdown) + ' (' + L.riskSnapshot.markedToMarketDrawdownPct.toFixed(2) + '%)';
     $('lm-locks').textContent = 'Daily loss ' + (L.dailyRisk.dailyLossLocked ? 'LOCKED' : 'open') + ' ($' + DAILY_LOSS_LIMIT + ') · Drawdown ' + (L.drawdownLocked ? 'LOCKED' : 'open') + ' (' + DRAWDOWN_LOCK_PCT + '%)';
-    const p = L.position;
-    $('lm-position').textContent = p ? p.direction + ' ' + p.size + ' ' + p.symbol + ' @ ' + p.entry.toFixed(Feed.getSymbol(p.symbol).digits) + ' · SL ' + p.stop + ' · TP ' + p.target : 'Flat';
-    // Buttons stay clickable while the feed is paused: a tap always gives clear feedback (fills at the
-    // last released delayed price during the 20s warm-up, or explains exactly why it cannot fill).
-    $('paper-close').disabled = !p;
-    $('paper-long').disabled = Boolean(p);
-    $('paper-short').disabled = Boolean(p);
+    const openList = Array.isArray(L.openPositions) ? L.openPositions : (L.position ? [L.position] : []);
+    const avail = Number.isFinite(L.availableBalance) ? L.availableBalance : L.balance;
+    if (!openList.length) {
+      $('lm-position').textContent = 'Flat · Avail ' + fmtMoney(avail);
+    } else if (openList.length === 1) {
+      const p = openList[0];
+      const amtTag = p.notional ? ' (' + fmtMoney(p.notional) + ')' : '';
+      $('lm-position').textContent = '#' + (p.num || 1) + ' ' + p.direction + ' ' + p.symbol + amtTag + ' @ ' + p.entry.toFixed(Feed.getSymbol(p.symbol).digits) + ' · Avail ' + fmtMoney(avail);
+    } else {
+      $('lm-position').textContent = openList.length + ' open (' + fmtMoney(L.allocatedNotional || 0) + ' deployed) · Avail ' + fmtMoney(avail);
+    }
+    // Always keep Buy/Sell clickable so you can stack multiple positions (engine enforces buying power & risk locks).
+    $('paper-close').disabled = !openList.length;
+    $('paper-long').disabled = false;
+    $('paper-short').disabled = false;
+    renderLivePositionsBar(snap);
     renderQuickTrade(snap);
     const body = $('lm-trades');
     body.replaceChildren(...L.trades.slice(0, 8).map(t => {
@@ -306,13 +349,114 @@
       updateAmountHelp();
     });
   }
+  function pnlStatusLabel(un) {
+    if (un > 0.004) return { label: 'IN THE GREEN', sign: 'pos' };
+    if (un < -0.004) return { label: 'IN THE RED', sign: 'neg' };
+    return { label: 'EVEN', sign: 'flat' };
+  }
+
+  function fmtSignedMoney(n) {
+    return (n > 0 ? '+$' : n < 0 ? '-$' : '$') + Math.abs(n).toFixed(2);
+  }
+
+  function renderLivePositionsBar(snap) {
+    const bar = $('live-positions-bar');
+    if (!bar) return;
+    const L = snap ? snap.ledger : null;
+    const list = L && Array.isArray(L.openPositions) ? L.openPositions : (L && L.position ? [L.position] : []);
+    const countEl = $('lp-count');
+    const pill = $('lp-pnl-pill');
+    const stateEl = $('lp-pnl-state');
+    const valEl = $('lp-pnl-value');
+    const closeAllBtn = $('lp-close-all');
+    const listEl = $('lp-list');
+
+    countEl.textContent = String(list.length);
+    closeAllBtn.hidden = list.length < 2;
+
+    if (!list.length) {
+      pill.dataset.sign = 'flat';
+      stateEl.textContent = 'FLAT';
+      valEl.textContent = '$0.00 (0.00%)';
+      const empty = document.createElement('p');
+      empty.className = 'muted lp-empty';
+      empty.textContent = 'No open positions — place a trade in Quick Trade to see your live Entry, TP, and SL bars on the chart.';
+      listEl.replaceChildren(empty);
+      return;
+    }
+
+    const totalUn = L.unrealizedPnl || 0;
+    const totalNotional = list.reduce((sum, p) => sum + (Number.isFinite(p.notional) ? p.notional : p.size * p.entry * p.multiplier), 0);
+    const totalPct = totalNotional > 0 ? (totalUn / totalNotional) * 100 : 0;
+    const st = pnlStatusLabel(totalUn);
+    pill.dataset.sign = st.sign;
+    stateEl.textContent = st.label;
+    valEl.textContent = fmtSignedMoney(totalUn) + ' (' + (totalPct >= 0 ? '+' : '') + totalPct.toFixed(2) + '%)';
+
+    const livePx = snap ? snap.lastPrice : null;
+    const rows = list.map((p, idx) => {
+      const digits = Feed.getSymbol(p.symbol).digits;
+      const notional = Number.isFinite(p.notional) ? p.notional : p.size * p.entry * p.multiplier;
+      const un = Number.isFinite(p.unrealizedPnl) ? p.unrealizedPnl : 0;
+      const pct = Number.isFinite(p.unrealizedPct) ? p.unrealizedPct : (notional > 0 ? (un / notional) * 100 : 0);
+      const pSt = pnlStatusLabel(un);
+
+      const row = document.createElement('div');
+      row.className = 'lp-row';
+      row.dataset.posId = p.id;
+      row.dataset.sign = pSt.sign;
+
+      const left = document.createElement('div');
+      left.className = 'lp-row-main';
+      const badge = document.createElement('span');
+      badge.className = 'lp-side-badge ' + (p.direction === 'Long' ? 'is-long' : 'is-short');
+      badge.textContent = '#' + (p.num || (idx + 1)) + ' ' + p.direction.toUpperCase();
+      const symEl = document.createElement('span');
+      symEl.className = 'lp-sym';
+      symEl.textContent = p.symbol + ' ' + fmtMoney(notional);
+      const pxEl = document.createElement('span');
+      pxEl.className = 'lp-px';
+      const liveStr = (p.symbol === ui.symbol && Number.isFinite(livePx)) ? livePx.toFixed(digits) : '—';
+      pxEl.textContent = 'Entry ' + p.entry.toFixed(digits) + ' → Live ' + liveStr;
+      left.append(badge, symEl, pxEl);
+
+      const mid = document.createElement('div');
+      mid.className = 'lp-row-levels';
+      const tpEl = document.createElement('span');
+      tpEl.className = 'lp-lvl lp-tp';
+      tpEl.textContent = 'TP ' + p.target.toFixed(digits);
+      const slEl = document.createElement('span');
+      slEl.className = 'lp-lvl lp-sl';
+      slEl.textContent = 'SL ' + p.stop.toFixed(digits);
+      mid.append(tpEl, slEl);
+
+      const right = document.createElement('div');
+      right.className = 'lp-row-right';
+      const pnlEl = document.createElement('span');
+      pnlEl.className = 'lp-row-pnl';
+      pnlEl.dataset.sign = pSt.sign;
+      pnlEl.textContent = fmtSignedMoney(un) + ' (' + (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%)';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lp-close-btn';
+      btn.dataset.closePos = p.id;
+      btn.textContent = 'Close';
+      btn.addEventListener('click', () => closePaper('Manual close', p.id));
+      right.append(pnlEl, btn);
+
+      row.append(left, mid, right);
+      return row;
+    });
+    listEl.replaceChildren(...rows);
+  }
+
   function updateAmountHelp(snap = currentSnapshot()) {
     const help = $('qt-amount-help');
     if (!help) return;
-    const bal = snap ? snap.ledger.balance : START_BALANCE;
+    const avail = snap && Number.isFinite(snap.ledger.availableBalance) ? snap.ledger.availableBalance : (snap ? snap.ledger.balance : START_BALANCE);
     const amt = readAmount();
     const px = snap ? snap.lastPrice : null;
-    let txt = 'Available paper balance: ' + fmtMoney(bal) + '.';
+    let txt = 'Available buying power: ' + fmtMoney(avail) + '.';
     if (Number.isFinite(amt) && amt > 0 && px) {
       const qty = amt / (px * sym().multiplier);
       txt += ' ≈ ' + qty.toFixed(sym().assetClass === 'forex' ? 0 : 6) + ' ' + ui.symbol + ' @ ' + fmtP(px) + '.';
@@ -340,21 +484,30 @@
     const box = $('quick-trade');
     if (!box) return;
     const L = snap ? snap.ledger : null;
-    const p = L && L.position;
+    const openList = L && Array.isArray(L.openPositions) ? L.openPositions : (L && L.position ? [L.position] : []);
     const posBox = $('qt-position');
-    posBox.hidden = !p;
-    $('qt-buy').disabled = Boolean(p);
-    $('qt-sell').disabled = Boolean(p);
-    $('qt-close').disabled = !p;
-    for (const el of amountInputs()) el.disabled = Boolean(p);
-    if (p) {
-      const digits = Feed.getSymbol(p.symbol).digits;
-      const notional = p.notionalUsd !== null && p.notionalUsd !== undefined ? p.notionalUsd : p.size * p.entry * p.multiplier;
-      $('qt-position-text').textContent = p.direction + ' ' + p.symbol + ' · ' + fmtMoney(notional) + ' (' + p.size + ') @ ' + p.entry.toFixed(digits);
-      const un = L.unrealizedPnl;
+    posBox.hidden = !openList.length;
+    // Keep Buy, Sell, and Amount always enabled so you can stack multiple positions!
+    $('qt-buy').disabled = false;
+    $('qt-sell').disabled = false;
+    $('qt-close').disabled = !openList.length;
+    for (const el of amountInputs()) el.disabled = false;
+    if (openList.length) {
+      const totalUn = L.unrealizedPnl || 0;
+      const totalNotional = openList.reduce((sum, p) => sum + (Number.isFinite(p.notional) ? p.notional : p.size * p.entry * p.multiplier), 0);
+      const totalPct = totalNotional > 0 ? (totalUn / totalNotional) * 100 : 0;
+      const st = pnlStatusLabel(totalUn);
+      const latest = openList[openList.length - 1];
+      const digits = Feed.getSymbol(latest.symbol).digits;
+      const livePx = snap && Number.isFinite(snap.lastPrice) ? snap.lastPrice.toFixed(digits) : '—';
+      $('qt-position-text').textContent = openList.length === 1
+        ? ('1 open · Entry ' + latest.entry.toFixed(digits) + ' → Live ' + livePx)
+        : (openList.length + ' open (' + fmtMoney(totalNotional) + ') · Live ' + livePx);
       const pnlEl = $('qt-position-pnl');
-      pnlEl.textContent = 'Live P&L ' + (un >= 0 ? '+' : '') + fmtMoney(un);
-      pnlEl.dataset.sign = un > 0 ? 'pos' : un < 0 ? 'neg' : 'flat';
+      pnlEl.textContent = st.label + ' · ' + fmtSignedMoney(totalUn) + ' (' + (totalPct >= 0 ? '+' : '') + totalPct.toFixed(2) + '%)';
+      pnlEl.dataset.sign = st.sign;
+      posBox.dataset.sign = st.sign;
+      $('qt-close').textContent = openList.length > 1 ? 'Close All (' + openList.length + ')' : 'Close Position';
     }
     updateAmountHelp(snap);
     const r = manualFillReadiness(snap);
@@ -390,15 +543,18 @@
     renderAll();
   }
 
-  function closePaper(reason) {
+  function closePaper(reason, positionId, closeAll = false) {
     if (!ui.session) return;
-    const res = ui.session.closePaperOrder({ reason, allowReleasedPriceWhilePaused: true }, Date.now());
+    const res = ui.session.closePaperOrder({ positionId, closeAll, reason, allowReleasedPriceWhilePaused: true }, Date.now());
     const statusEl = $('paper-status');
     if (!res.ok) {
       statusEl.textContent = res.reason || ('Close rejected (' + res.code + ').');
+    } else if (closeAll && Array.isArray(res.trades)) {
+      const totalPnl = res.trades.reduce((s, t) => s + t.pnl, 0);
+      statusEl.textContent = 'Closed ' + res.trades.length + ' paper positions · Total P&L ' + fmtSignedMoney(totalPnl) + '.';
     } else {
       const t = res.trade;
-      statusEl.textContent = 'Paper position closed (' + t.reason + ') @ ' + fmtP(t.exit) + ' · P&L ' + fmtMoney(t.pnl) + '.';
+      statusEl.textContent = 'Paper #' + (t.num || 1) + ' ' + t.direction + ' closed (' + t.reason + ') @ ' + fmtP(t.exit) + ' · P&L ' + fmtSignedMoney(t.pnl) + '.';
     }
     if ($('qt-status')) { $('qt-status').textContent = statusEl.textContent; $('qt-status').dataset.kind = res.ok ? 'ok' : 'blocked'; }
     renderAll();
@@ -550,34 +706,25 @@
     }
   }, 250);
 
-  // ---------- TradingView tab ----------
+  // ---------- Interactive Lightweight Charts setup ----------
   function renderTradingView() {
-    const host = $('tv-widget');
-    const key = ui.symbol + '|' + ui.timeframe;
-    const tvSym = Feed.tradingViewSymbol(ui.symbol);
-    $('tv-attribution').href = Feed.tradingViewAttributionUrl(ui.symbol);
-    $('tv-attribution').textContent = tvSym + ' chart by TradingView';
+    ensureInteractiveChart();
     const fut = $('tv-futures-note');
-    fut.hidden = sym().assetClass !== 'futures';
-    if (!fut.hidden) fut.textContent = 'TradingView proxy: ' + ui.symbol + ' is shown as ' + tvSym + ' (' + (ui.symbol === 'NQ' ? 'US Nas 100' : 'S&P 500') + ' index CFD from OANDA), because CME blocks E-mini futures symbols in the free embedded chart. Signals and paper orders still use the ' + ui.symbol + ' Simulated Demo Stream.';
-    if (ui.tvLoadedKey === key) return;
-    ui.tvLoadedKey = key;
-    host.replaceChildren();
-    const container = document.createElement('div');
-    container.className = 'tradingview-widget-container';
-    container.style.height = '100%'; container.style.width = '100%';
-    const inner = document.createElement('div');
-    inner.className = 'tradingview-widget-container__widget';
-    inner.style.height = 'calc(100% - 32px)'; inner.style.width = '100%';
-    const script = document.createElement('script');
-    script.type = 'text/javascript';
-    script.src = Feed.TRADINGVIEW_SCRIPT;
-    script.async = true;
-    script.textContent = JSON.stringify(Feed.tradingViewWidgetConfig(ui.symbol, ui.timeframe));
-    script.onerror = () => { $('tv-status').textContent = 'TradingView widget could not load (offline or blocked). Signals and paper trading still work from the background price feed.'; };
-    container.append(inner, script);
-    host.append(container);
-    $('tv-status').textContent = 'TradingView ' + tvSym + ' · interval ' + Feed.tradingViewInterval(ui.timeframe) + ' (external timing)';
+    if (fut) {
+      fut.hidden = ui.sessionMode !== 'simulated-demo';
+      if (!fut.hidden) {
+        fut.textContent = ui.symbol + ' is running on the Simulated Demo Stream (no CME embed block) — Entry, TP, and SL bars stay synced directly to your $5,000 paper ledger.';
+      }
+    }
+    if ($('tv-attribution')) {
+      $('tv-attribution').href = 'https://www.tradingview.com/lightweight-charts/';
+      $('tv-attribution').textContent = 'Powered by TradingView Lightweight Charts';
+    }
+    if ($('tv-status')) {
+      $('tv-status').textContent = ui.symbol + ' · ' + ui.timeframe + ' · drag TP/SL bars directly on chart';
+    }
+    const snap = currentSnapshot();
+    if (snap) renderChart(snap);
   }
 
   // ---------- mode toggle (strict isolation between Market (Paper) and Offline Replay) ----------
@@ -667,12 +814,18 @@
       return;
     }
     let stop, target;
-    if (e && e.plan && e.direction === direction) { stop = e.plan.stop; target = e.plan.target; }
-    else {
-      const a = (e && e.atr) || px * 0.002;
-      const rp = v => Number(v.toFixed(sym().digits));
-      stop = rp(direction === 'Long' ? px - 1.5 * a : px + 1.5 * a);
-      target = rp(direction === 'Long' ? px + 3 * a : px - 3 * a);
+    const rp = v => Number(v.toFixed(sym().digits));
+    if (e && e.plan && e.direction === direction &&
+        ((direction === 'Long' && e.plan.stop < px && px < e.plan.target) ||
+         (direction === 'Short' && e.plan.target < px && px < e.plan.stop))) {
+      stop = e.plan.stop;
+      target = e.plan.target;
+    } else {
+      const atrDist = (e && Number.isFinite(e.atr) && e.atr > 0) ? e.atr : null;
+      const slDist = Math.max(atrDist ? 1.5 * atrDist : px * 0.005, px * 0.0025);
+      const tpDist = Math.max(atrDist ? 2.25 * atrDist : px * 0.0075, px * 0.0038);
+      stop = rp(direction === 'Long' ? px - slDist : px + slDist);
+      target = rp(direction === 'Long' ? px + tpDist : px - tpDist);
     }
     openPaper(direction, stop, target, amountUsd !== undefined ? 'Manual paper order · ' + fmtMoney(amountUsd) : 'Manual paper order', amountUsd);
   }
@@ -681,7 +834,17 @@
   $('paper-close').addEventListener('click', () => closePaper('Manual close'));
   if ($('qt-buy')) $('qt-buy').addEventListener('click', () => manualFromEvaluation('Long', readAmount()));
   if ($('qt-sell')) $('qt-sell').addEventListener('click', () => manualFromEvaluation('Short', readAmount()));
-  if ($('qt-close')) $('qt-close').addEventListener('click', () => closePaper('Manual close'));
+  if ($('qt-close')) $('qt-close').addEventListener('click', () => {
+    const snap = currentSnapshot();
+    const count = snap && snap.ledger && snap.ledger.openPositions ? snap.ledger.openPositions.length : 0;
+    closePaper('Manual close', undefined, count > 1);
+  });
+  if ($('lp-close-all')) $('lp-close-all').addEventListener('click', () => closePaper('Close all', undefined, true));
+
+  globalThis.Tr001LiveUI = {
+    getSnapshot: currentSnapshot,
+    getChart: () => ui.chart
+  };
 
   // init
   const thBounds = Threshold.uiThresholdBounds();
