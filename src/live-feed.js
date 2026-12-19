@@ -749,13 +749,124 @@ const Tr001LiveFeed = (() => {
     return 'https://www.tradingview.com/symbols/' + tradingViewSymbol(symbol).replace(':', '-') + '/';
   }
 
+
+  /**
+   * "While you were away" crypto history: REAL Coinbase public candles covering [startMs, endMs].
+   * Picks the finest granularity (1m → 5m → 15m → 1h) that keeps the request count small, pages
+   * Coinbase (max 300 candles per request), falls back to Binance public klines, and NEVER
+   * substitutes synthetic data. Resolves { bars, timeframe, intervalMs, provider, unavailable, reason? }.
+   */
+  async function fetchCryptoHistoryRange({ symbol, startMs, endMs, maxBars = 1500 } = {}, deps = {}) {
+    const s = getSymbol(symbol);
+    if (s.assetClass !== 'crypto') throw Error('Crypto history range only covers crypto symbols.');
+    const fetchImpl = deps.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+    const timeoutMs = deps.timeoutMs ?? 8000;
+    const span = Math.max(0, endMs - startMs);
+    const order = ['1m', '5m', '15m', '1h'];
+    let tf = TIMEFRAMES['1h'];
+    for (const id of order) {
+      if (span / TIMEFRAMES[id].ms <= maxBars || id === '1h') { tf = TIMEFRAMES[id]; break; }
+    }
+    const getJson = async (url) => {
+      if (!fetchImpl) throw Error('fetch unavailable');
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      try {
+        const res = await fetchImpl(url, ctrl ? { signal: ctrl.signal } : undefined);
+        if (!res || !res.ok) throw Error('HTTP ' + (res && res.status));
+        return await res.json();
+      } finally { if (timer) clearTimeout(timer); }
+    };
+    const from = Math.max(0, startMs - tf.ms);
+    const pageMs = 300 * tf.ms;
+    const maxPages = Math.ceil(maxBars / 300) + 2;
+    try {
+      let all = [];
+      let cursor = from;
+      let pages = 0;
+      while (cursor < endMs + tf.ms && pages < maxPages) {
+        const pageEnd = Math.min(endMs + tf.ms, cursor + pageMs);
+        const url = coinbaseCandlesUrl(s.symbol, tf.id) +
+          '&start=' + encodeURIComponent(new Date(cursor).toISOString()) +
+          '&end=' + encodeURIComponent(new Date(pageEnd).toISOString());
+        all = all.concat(normalizeCoinbaseCandles(await getJson(url)));
+        cursor = pageEnd;
+        pages++;
+      }
+      all = dedupeSort(all);
+      if (all.length) return { bars: all, timeframe: tf.id, intervalMs: tf.ms, provider: 'coinbase', unavailable: false };
+      throw Error('empty');
+    } catch (_) { /* try Binance */ }
+    try {
+      let all = [];
+      let cursor = from;
+      let pages = 0;
+      while (cursor < endMs + tf.ms && pages < maxPages) {
+        const url = 'https://data-api.binance.vision/api/v3/klines?symbol=' + s.binance + '&interval=' + tf.binance +
+          '&startTime=' + Math.floor(cursor) + '&endTime=' + Math.floor(endMs + tf.ms) + '&limit=1000';
+        const rows = normalizeBinanceKlines(await getJson(url));
+        if (!rows.length) break;
+        all = all.concat(rows);
+        const lastOpen = Date.parse(rows[rows.length - 1].timestampUtc);
+        if (lastOpen + tf.ms <= cursor) break;
+        cursor = lastOpen + tf.ms;
+        pages++;
+      }
+      all = dedupeSort(all);
+      if (all.length) return { bars: all, timeframe: tf.id, intervalMs: tf.ms, provider: 'binance', unavailable: false };
+    } catch (_) { /* unavailable */ }
+    return { bars: [], timeframe: tf.id, intervalMs: tf.ms, provider: 'none', unavailable: true, reason: 'Public crypto history unavailable for away catch-up.' };
+  }
+
+  /**
+   * Deterministic Simulated Demo Stream bars for the elapsed "away" window [fromMs, toMs].
+   * 1m steps; for long absences the step widens (still aligned to 1m) so at most maxBars bars are
+   * produced and catch-up stays instant. Each bar is derived from (symbol, seed, bar index), so the
+   * same saved state always replays the same path. Every bar is tagged simulated: true.
+   */
+  function generateElapsedSimulatedBars({ symbol, fromMs, toMs, startPrice, seed = 7, maxBars = 500 } = {}) {
+    const s = getSymbol(symbol);
+    const out = { bars: [], intervalMs: 60000 };
+    if (!finite(fromMs) || !finite(toMs) || !positive(startPrice) || toMs <= fromMs) return out;
+    const base = 60000;
+    const span = toMs - fromMs;
+    const stepMult = Math.max(1, Math.ceil(span / (base * maxBars)));
+    const stepMs = base * stepMult;
+    out.intervalMs = stepMs;
+    const roundTick = p => Number((Math.round(p / s.tickSize) * s.tickSize).toFixed(s.digits));
+    const scale = Math.sqrt(stepMs / 60000);
+    let price = startPrice;
+    let drift = 0;
+    let t = fromMs;
+    let k = 0;
+    while (t < toMs && k < maxBars + 1) {
+      const idx = Math.floor(t / stepMs);
+      const rnd = mulberry32(hashSeed(s.symbol + '|away|' + seed + '|' + stepMs + '|' + idx));
+      const open = price;
+      drift = drift * 0.96 + gauss(rnd) * 0.25;
+      let hi = open, lo = open, c = open;
+      for (let j = 0; j < 6; j++) {
+        c = c * (1 + (gauss(rnd) + drift) * s.vol * scale / Math.sqrt(6));
+        hi = Math.max(hi, c); lo = Math.min(lo, c);
+      }
+      const o = roundTick(open), cl = roundTick(c);
+      const h = Math.max(roundTick(hi), o, cl), l = Math.min(roundTick(lo), o, cl);
+      out.bars.push({ ...makeBar(t, o, h, l, cl, Number((50 + rnd() * 150).toFixed(4))), simulated: true });
+      price = cl;
+      t += stepMs;
+      k++;
+    }
+    out.endPrice = price;
+    return out;
+  }
+
   return {
     INTERFACE_VERSION, TARGET_DELAY_MS, DEFAULT_STALE_THRESHOLD_MS,
     TIMEFRAMES, ASSET_CLASSES, PROVIDER_METADATA, SYMBOLS,
     getSymbol, symbolsFor, getTimeframe, computeDelayPolicy, getProviderMetadata, filterBarsByCutoff,
     normalizeCoinbaseCandles, normalizeBinanceKlines, coinbaseCandlesUrl, binanceKlinesUrl,
     parseCoinbaseMessage, normalizeTick, createCandleState, applyTick, rollByClock, allBars, completedBars,
-    generateSimulatedBars, createSimulatedTicker,
+    generateSimulatedBars, createSimulatedTicker, generateElapsedSimulatedBars, fetchCryptoHistoryRange,
     registerAdapter, unregisterAdapter, configuredAdapterFor, simulatedBadge, describeSource,
     SIMULATED_DEMO_BADGE, SIMULATED_DEMO_ASSET_CLASSES, resolvePaperSessionMode,
     seedCandles, openStream,

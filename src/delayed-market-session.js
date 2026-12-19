@@ -153,7 +153,7 @@ const Tr001DelayedSession = (() => {
         drawdownLockPct,
         balance,
         position: latest ? { ...latest } : null,
-        openPositions: openPositions.map(p => ({ ...p })),
+        openPositions: openPositions.map(p => { const c = { ...p }; delete c.catchUpFromMs; return c; }),
         nextPositionSeq,
         trades: trades.map(t => ({ ...t })),
         lastMarkMs,
@@ -171,18 +171,25 @@ const Tr001DelayedSession = (() => {
       if (!Array.isArray(acct.trades)) throw Error('accountState.trades must be an array.');
       risk.importState(acct.riskState);
       balance = acct.balance;
-      if (Array.isArray(acct.openPositions)) {
-        openPositions = acct.openPositions.map((p, i) => ({
+      const normPos = (p, i) => {
+        const openedMs = finite(p.openedAtMs) ? p.openedAtMs : (p.openedAt ? Date.parse(p.openedAt) : NaN);
+        return {
           ...p,
           id: p.id || ('pos-' + (i + 1)),
-          num: finite(p.num) ? p.num : (i + 1)
-        }));
+          num: finite(p.num) ? p.num : (i + 1),
+          stop: finite(p.stop) && p.stop > 0 ? p.stop : null,
+          target: finite(p.target) && p.target > 0 ? p.target : null,
+          openedAtMs: finite(openedMs) ? openedMs : null,
+          lastEvaluatedMs: finite(p.lastEvaluatedMs) ? p.lastEvaluatedMs : (finite(openedMs) ? openedMs : null),
+          // Baseline for the away catch-up: live ticks released after reload must not skip the missed bars.
+          catchUpFromMs: finite(p.lastEvaluatedMs) ? p.lastEvaluatedMs : (finite(openedMs) ? openedMs : null),
+          reason: p.reason || p.source || 'Manual paper order'
+        };
+      };
+      if (Array.isArray(acct.openPositions)) {
+        openPositions = acct.openPositions.map(normPos);
       } else if (acct.position) {
-        openPositions = [{
-          ...acct.position,
-          id: acct.position.id || 'pos-1',
-          num: finite(acct.position.num) ? acct.position.num : 1
-        }];
+        openPositions = [normPos(acct.position, 0)];
       } else {
         openPositions = [];
       }
@@ -389,6 +396,9 @@ const Tr001DelayedSession = (() => {
         notional: notionalUsd,
         openedAt: ts,
         openedCutoffUtc: iso(cutoffMs),
+        openedAtMs: Date.parse(ts),
+        lastEvaluatedMs: Date.parse(ts),
+        reason: sourceLabel,
         source: sourceLabel
       };
       openPositions.push(pos);
@@ -419,28 +429,41 @@ const Tr001DelayedSession = (() => {
       const snapshot = openPositions.slice();
       for (const p of snapshot) {
         if (p.symbol !== symInfo.symbol) continue;
+        const hasStop = finite(p.stop) && p.stop > 0;
+        const hasTarget = finite(p.target) && p.target > 0;
+        let res = null;
         if (p.direction === 'Long') {
-          if (price <= p.stop) { closed.push(closeInternal(p.stop, 'Stop-loss triggered', eventMs, p.id)); }
-          else if (price >= p.target) { closed.push(closeInternal(p.target, 'Take-profit reached', eventMs, p.id)); }
+          if (hasStop && price <= p.stop) { res = closeInternal(p.stop, 'Stop-loss triggered', eventMs, p.id); }
+          else if (hasTarget && price >= p.target) { res = closeInternal(p.target, 'Take-profit reached', eventMs, p.id); }
         } else {
-          if (price >= p.stop) { closed.push(closeInternal(p.stop, 'Stop-loss triggered', eventMs, p.id)); }
-          else if (price <= p.target) { closed.push(closeInternal(p.target, 'Take-profit reached', eventMs, p.id)); }
+          if (hasStop && price >= p.stop) { res = closeInternal(p.stop, 'Stop-loss triggered', eventMs, p.id); }
+          else if (hasTarget && price <= p.target) { res = closeInternal(p.target, 'Take-profit reached', eventMs, p.id); }
         }
+        if (res) closed.push(res);
+        else if (finite(eventMs)) p.lastEvaluatedMs = Math.max(finite(p.lastEvaluatedMs) ? p.lastEvaluatedMs : 0, eventMs);
       }
       return closed;
     }
 
-    function updateOpenPositionLevels({ positionId, stop, target } = {}) {
+    function updateOpenPositionLevels({ positionId, stop, target, clearStop = false, clearTarget = false } = {}) {
       if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
       if (!openPositions.length) return { ok: false, code: 'NO_POSITION', reason: 'No open paper position.' };
       const p = positionId !== undefined && positionId !== null
         ? openPositions.find(x => x.id === positionId)
         : latestPosition();
       if (!p) return { ok: false, code: 'NO_POSITION', reason: 'Open position not found.' };
-      const newStop = stop !== undefined && stop !== null ? Number(stop) : p.stop;
-      const newTarget = target !== undefined && target !== null ? Number(target) : p.target;
-      if (!finite(newStop) || newStop <= 0 || !finite(newTarget) || newTarget <= 0) {
-        return { ok: false, code: 'INVALID_LEVEL', reason: 'Stop Loss and Take Profit must be positive prices.' };
+      // Optional No-SL / No-TP: passing null (or clearStop/clearTarget) removes that level.
+      const wantClearStop = clearStop === true || stop === null;
+      const wantClearTarget = clearTarget === true || target === null;
+      const curStop = finite(p.stop) && p.stop > 0 ? p.stop : null;
+      const curTarget = finite(p.target) && p.target > 0 ? p.target : null;
+      const newStop = wantClearStop ? null : (stop !== undefined ? Number(stop) : curStop);
+      const newTarget = wantClearTarget ? null : (target !== undefined ? Number(target) : curTarget);
+      if (newStop !== null && (!finite(newStop) || newStop <= 0)) {
+        return { ok: false, code: 'INVALID_LEVEL', reason: 'Stop Loss must be a positive price.' };
+      }
+      if (newTarget !== null && (!finite(newTarget) || newTarget <= 0)) {
+        return { ok: false, code: 'INVALID_LEVEL', reason: 'Take Profit must be a positive price.' };
       }
       const refPrice = (p.symbol === symInfo.symbol && lastPrice() !== null) ? lastPrice() : p.entry;
       if (p.direction === 'Long') {
@@ -450,7 +473,7 @@ const Tr001DelayedSession = (() => {
         if (target !== undefined && target !== null && newTarget <= refPrice) {
           return { ok: false, code: 'INVALID_LEVEL', reason: 'Long Take Profit must stay above the current price.' };
         }
-        if (!(newStop < newTarget)) {
+        if (newStop !== null && newTarget !== null && !(newStop < newTarget)) {
           return { ok: false, code: 'INVALID_LEVEL', reason: 'Long Stop Loss must be below Take Profit.' };
         }
       } else {
@@ -460,13 +483,13 @@ const Tr001DelayedSession = (() => {
         if (target !== undefined && target !== null && newTarget >= refPrice) {
           return { ok: false, code: 'INVALID_LEVEL', reason: 'Short Take Profit must stay below the current price.' };
         }
-        if (!(newTarget < newStop)) {
+        if (newStop !== null && newTarget !== null && !(newTarget < newStop)) {
           return { ok: false, code: 'INVALID_LEVEL', reason: 'Short Take Profit must be below Stop Loss.' };
         }
       }
       p.stop = newStop;
       p.target = newTarget;
-      p.riskAtStop = Math.round(Math.abs(p.entry - newStop) * p.size * p.multiplier * 1e8) / 1e8;
+      p.riskAtStop = newStop !== null ? Math.round(Math.abs(p.entry - newStop) * p.size * p.multiplier * 1e8) / 1e8 : null;
       return { ok: true, position: enrichPosition(p, lastPrice()) };
     }
 
@@ -782,6 +805,138 @@ const Tr001DelayedSession = (() => {
       };
     }
 
+    /**
+     * "While you were away" chronological catch-up.
+     * Replays missed bars (real Coinbase history for crypto, deterministic simulated bars for the
+     * Simulated Demo Stream) in strict chronological order and checks every open position's stop/target
+     * against each bar's low/high. Conservative tie-break: if stop AND target are both touched inside
+     * the same candle, the stop fills first. Positions without SL/TP simply stay open.
+     * Only bars fully released by the delayed cutoff (bar close <= cutoffMs) are evaluated.
+     * A position only evaluates bars that OPENED strictly after its lastEvaluatedMs (never re-checks
+     * price action from before it was opened / last evaluated).
+     * Exit checks here are intentionally NOT gated by fillsPaused: the bars are released history.
+     */
+    function reconcileAwayBars({ bars = [], nowMs = Date.now(), intervalMs } = {}) {
+      if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
+      if (!finite(nowMs)) throw Error('nowMs must be a finite number.');
+      const tfMs = finite(intervalMs) && intervalMs > 0 ? intervalMs : tfInfo.ms;
+      const cutoff = nowMs - delayPolicy.effectiveDelayMs;
+      const summary = {
+        ok: true,
+        sessionMode,
+        symbol: symInfo.symbol,
+        intervalMs: tfMs,
+        nowMs,
+        cutoffMs: cutoff,
+        barsChecked: 0,
+        droppedUnreleasedBars: 0,
+        firstBarMs: null,
+        lastBarCloseMs: null,
+        awayFromMs: null,
+        awayMs: 0,
+        closed: [],
+        stillOpen: []
+      };
+      const norm = [];
+      for (const b of Array.isArray(bars) ? bars : []) {
+        if (!b || typeof b !== 'object') continue;
+        const openMs = finite(b.timeMs) ? b.timeMs : Date.parse(b.timestampUtc || b.timestamp);
+        if (!finite(openMs)) continue;
+        if (![b.open, b.high, b.low, b.close].every(v => finite(v) && v > 0)) continue;
+        norm.push({ openMs, open: b.open, high: b.high, low: b.low, close: b.close });
+      }
+      norm.sort((a, b) => a.openMs - b.openMs);
+      const dedup = [];
+      for (const b of norm) {
+        if (dedup.length && dedup[dedup.length - 1].openMs === b.openMs) dedup[dedup.length - 1] = b;
+        else dedup.push(b);
+      }
+      const released = [];
+      for (const b of dedup) {
+        if (b.openMs + tfMs > cutoff) { summary.droppedUnreleasedBars++; continue; }
+        released.push(b);
+      }
+
+      const tracked = openPositions.filter(p => p.symbol === symInfo.symbol);
+      const lastEvals = tracked.map(p => finite(p.lastEvaluatedMs) ? p.lastEvaluatedMs : (finite(p.openedAtMs) ? p.openedAtMs : null)).filter(v => v !== null);
+      if (lastEvals.length) summary.awayFromMs = Math.min(...lastEvals);
+
+      if (released.length) {
+        summary.firstBarMs = released[0].openMs;
+        for (const bar of released) {
+          const barCloseMs = bar.openMs + tfMs;
+          summary.barsChecked++;
+          summary.lastBarCloseMs = barCloseMs;
+          const snapshot = openPositions.slice();
+          for (const p of snapshot) {
+            if (p.symbol !== symInfo.symbol) continue;
+            if (!openPositions.includes(p)) continue;
+            const lastEval = finite(p.catchUpFromMs) ? p.catchUpFromMs : (finite(p.lastEvaluatedMs) ? p.lastEvaluatedMs : (finite(p.openedAtMs) ? p.openedAtMs : -Infinity));
+            if (!(bar.openMs >= lastEval)) continue;
+            const stop = finite(p.stop) && p.stop > 0 ? p.stop : null;
+            const target = finite(p.target) && p.target > 0 ? p.target : null;
+            let stopHit = false, targetHit = false;
+            if (p.direction === 'Long') {
+              stopHit = stop !== null && bar.low <= stop;
+              targetHit = target !== null && bar.high >= target;
+            } else {
+              stopHit = stop !== null && bar.high >= stop;
+              targetHit = target !== null && bar.low <= target;
+            }
+            if (stopHit || targetHit) {
+              const useStop = stopHit; // conservative: stop first when both touched
+              const exitPrice = useStop ? stop : target;
+              const eventMs = Math.min(barCloseMs, cutoff);
+              const res = closeInternal(exitPrice, useStop ? 'Stop-loss triggered while away' : 'Take-profit reached while away', eventMs, p.id);
+              if (res.ok) {
+                summary.closed.push({
+                  id: p.id,
+                  num: p.num,
+                  symbol: p.symbol,
+                  side: p.direction,
+                  direction: p.direction,
+                  entry: p.entry,
+                  exit: exitPrice,
+                  exitKind: useStop ? 'SL' : 'TP',
+                  bothTouchedSameCandle: stopHit && targetHit,
+                  pnl: res.trade.pnl,
+                  notional: positionNotional(p),
+                  barOpenMs: bar.openMs,
+                  barCloseMs,
+                  closedAtMs: eventMs,
+                  closedAt: res.trade.closedAt,
+                  reason: res.trade.reason
+                });
+              }
+            } else {
+              p.lastEvaluatedMs = Math.max(finite(p.lastEvaluatedMs) ? p.lastEvaluatedMs : 0, barCloseMs);
+              if (finite(p.catchUpFromMs)) p.catchUpFromMs = Math.max(p.catchUpFromMs, barCloseMs);
+            }
+          }
+        }
+      }
+
+      // Mark remaining open positions to the current released price.
+      const px = lastPrice();
+      const markMs = lastReleasedExchangeMs !== null ? Math.min(lastReleasedExchangeMs, cutoff) : cutoff;
+      if (px !== null) markLedger(markMs, px);
+      for (const p of openPositions) {
+        const e = enrichPosition(p, px);
+        summary.stillOpen.push({
+          id: p.id, num: p.num, symbol: p.symbol, side: p.direction, direction: p.direction,
+          entry: p.entry, stop: p.stop ?? null, target: p.target ?? null,
+          livePrice: p.symbol === symInfo.symbol ? px : null,
+          unrealizedPnl: e.unrealizedPnl, unrealizedPct: e.unrealizedPct,
+          lastEvaluatedMs: p.lastEvaluatedMs ?? null
+        });
+      }
+      if (summary.awayFromMs !== null) summary.awayMs = Math.max(0, nowMs - summary.awayFromMs);
+      for (const p of openPositions) delete p.catchUpFromMs;
+      summary.balance = balance;
+      summary.realizedPnl = Math.round((balance - startingBalance) * 1e8) / 1e8;
+      return summary;
+    }
+
     function reset() {
       candleState = Feed.createCandleState({ bars: [], timeframe: tfInfo.id, maxBars, allCompleted: true });
       pendingTicks = [];
@@ -828,6 +983,7 @@ const Tr001DelayedSession = (() => {
       openPaperOrder,
       closePaperOrder,
       updateOpenPositionLevels,
+      reconcileAwayBars,
       setThreshold,
       getStatus,
       getSnapshot,
@@ -868,11 +1024,169 @@ const Tr001DelayedSession = (() => {
       has(bucket) {
         check(bucket);
         return buckets[bucket] !== null;
+      },
+      clear(bucket) {
+        check(bucket);
+        buckets[bucket] = null;
       }
     };
   }
 
-  return { createDelayedMarketSession, createPaperAccountStore, ACCOUNT_BUCKETS, SIZE_STEP };
+
+  // ------------------------------------------------------------------------------------------
+  // Browser persistence (localStorage) — versioned keys, safe JSON parse, strict bucket isolation.
+  // ------------------------------------------------------------------------------------------
+  const PERSIST_VERSION = 1;
+  const PERSIST_PREFIX = 'tr001.persist.v' + PERSIST_VERSION + '.';
+  const PERSIST_KEYS = Object.freeze({
+    account: bucket => PERSIST_PREFIX + 'account.' + bucket,
+    prefs: PERSIST_PREFIX + 'prefs',
+    drawings: symbol => PERSIST_PREFIX + 'drawings.' + symbol,
+    sim: symbol => PERSIST_PREFIX + 'sim.' + symbol
+  });
+
+  function safeStorage(storage) {
+    if (storage) return storage;
+    try { return typeof localStorage !== 'undefined' ? localStorage : null; } catch (_) { return null; }
+  }
+  function readJson(storage, key) {
+    const st = safeStorage(storage);
+    if (!st) return null;
+    try {
+      const raw = st.getItem(key);
+      if (raw === null || raw === undefined || raw === '') return null;
+      return JSON.parse(raw);
+    } catch (_) { return null; }
+  }
+  function writeJson(storage, key, value) {
+    const st = safeStorage(storage);
+    if (!st) return false;
+    try { st.setItem(key, JSON.stringify(value)); return true; } catch (_) { return false; }
+  }
+  function removeKey(storage, key) {
+    const st = safeStorage(storage);
+    if (!st) return false;
+    try { st.removeItem(key); return true; } catch (_) { return false; }
+  }
+  function checkBucket(bucket) {
+    if (!ACCOUNT_BUCKETS.includes(bucket)) throw Error("account bucket must be 'market' or 'simulated-demo'.");
+  }
+
+  /** Validate a persisted account payload; returns the account state or null (never throws). */
+  function validatePersistedAccount(payload, bucket) {
+    if (!payload || typeof payload !== 'object') return null;
+    if (payload.persistVersion !== PERSIST_VERSION) return null;
+    if (payload.bucket !== bucket) return null;
+    const a = payload.account;
+    if (!a || typeof a !== 'object') return null;
+    if (a.sessionMode !== bucket) return null;
+    if (!finite(a.balance) || !Array.isArray(a.trades)) return null;
+    if (!a.riskState || typeof a.riskState !== 'object') return null;
+    if (a.openPositions !== undefined && !Array.isArray(a.openPositions)) return null;
+    return a;
+  }
+
+  function savePersistedAccount(bucket, accountState, storage, nowMs = Date.now()) {
+    checkBucket(bucket);
+    if (!accountState || typeof accountState !== 'object') return false;
+    if (accountState.sessionMode !== bucket) return false; // never cross buckets
+    const snap = accountState.riskState || {};
+    return writeJson(storage, PERSIST_KEYS.account(bucket), {
+      persistVersion: PERSIST_VERSION,
+      bucket,
+      savedAtMs: nowMs,
+      // Flat mirror of the headline account fields (account below is authoritative on restore).
+      balance: accountState.balance,
+      realizedPnl: finite(accountState.balance) && finite(accountState.startingBalance) ? Math.round((accountState.balance - accountState.startingBalance) * 1e8) / 1e8 : null,
+      dailyPnl: finite(snap.dailyRealizedPnl) ? snap.dailyRealizedPnl : null,
+      peakEquity: finite(snap.equityPeak) ? snap.equityPeak : null,
+      dailyLocked: Boolean(snap.dailyLossLocked),
+      nextPositionId: accountState.nextPositionSeq,
+      openPositions: Array.isArray(accountState.openPositions) ? accountState.openPositions : [],
+      trades: accountState.trades,
+      account: cloneAccount(accountState)
+    });
+  }
+
+  function loadPersistedAccount(bucket, storage) {
+    checkBucket(bucket);
+    return cloneAccount(validatePersistedAccount(readJson(storage, PERSIST_KEYS.account(bucket)), bucket));
+  }
+
+  function persistedAccountMeta(bucket, storage) {
+    checkBucket(bucket);
+    const p = readJson(storage, PERSIST_KEYS.account(bucket));
+    if (!validatePersistedAccount(p, bucket)) return null;
+    return { savedAtMs: finite(p.savedAtMs) ? p.savedAtMs : null };
+  }
+
+  function clearPersistedAccount(bucket, storage) {
+    checkBucket(bucket);
+    return removeKey(storage, PERSIST_KEYS.account(bucket));
+  }
+
+  const PREF_ASSET_CLASSES = ['crypto', 'stocks', 'forex', 'futures'];
+  const PREF_TIMEFRAMES = ['1m', '5m', '15m', '1h'];
+  function loadPrefs(storage) {
+    const p = readJson(storage, PERSIST_KEYS.prefs);
+    if (!p || typeof p !== 'object' || p.persistVersion !== PERSIST_VERSION) return null;
+    const out = {};
+    if (PREF_ASSET_CLASSES.includes(p.assetClass)) out.assetClass = p.assetClass;
+    if (typeof p.symbol === 'string' && /^[A-Z0-9-]{1,16}$/.test(p.symbol)) out.symbol = p.symbol;
+    if (PREF_TIMEFRAMES.includes(p.timeframe)) out.timeframe = p.timeframe;
+    if (finite(p.threshold)) out.threshold = p.threshold;
+    if (finite(p.amount) && p.amount > 0) out.amount = p.amount;
+    if (finite(p.lastSeenMs)) out.lastSeenMs = p.lastSeenMs;
+    return out;
+  }
+  function savePrefs(prefs, storage) {
+    const prev = readJson(storage, PERSIST_KEYS.prefs);
+    const base = prev && typeof prev === 'object' && prev.persistVersion === PERSIST_VERSION ? prev : {};
+    return writeJson(storage, PERSIST_KEYS.prefs, { ...base, ...prefs, persistVersion: PERSIST_VERSION });
+  }
+
+  function sanitizeDrawings(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    for (const d of list) {
+      if (!d || typeof d !== 'object') continue;
+      if (d.type === 'hline' && finite(d.price)) out.push({ type: 'hline', price: d.price });
+      else if ((d.type === 'trendline' || d.type === 'zone') && d.p1 && d.p2 &&
+        [d.p1.time, d.p1.price, d.p2.time, d.p2.price].every(finite)) {
+        out.push({ type: d.type, p1: { time: d.p1.time, price: d.p1.price }, p2: { time: d.p2.time, price: d.p2.price } });
+      }
+    }
+    return out;
+  }
+  function loadDrawings(symbol, storage) {
+    const p = readJson(storage, PERSIST_KEYS.drawings(symbol));
+    if (!p || typeof p !== 'object' || p.persistVersion !== PERSIST_VERSION || p.symbol !== symbol) return [];
+    return sanitizeDrawings(p.drawings);
+  }
+  function saveDrawings(symbol, drawings, storage) {
+    return writeJson(storage, PERSIST_KEYS.drawings(symbol), { persistVersion: PERSIST_VERSION, symbol, drawings: sanitizeDrawings(drawings) });
+  }
+
+  function loadSimState(symbol, storage) {
+    const p = readJson(storage, PERSIST_KEYS.sim(symbol));
+    if (!p || typeof p !== 'object' || p.persistVersion !== PERSIST_VERSION || p.symbol !== symbol) return null;
+    if (!finite(p.lastMs) || !finite(p.lastPrice) || p.lastPrice <= 0) return null;
+    return { symbol, lastMs: p.lastMs, lastPrice: p.lastPrice, seed: finite(p.seed) ? p.seed : 7, savedAtMs: finite(p.savedAtMs) ? p.savedAtMs : null };
+  }
+  function saveSimState(symbol, st, storage, nowMs = Date.now()) {
+    if (!st || !finite(st.lastMs) || !finite(st.lastPrice) || st.lastPrice <= 0) return false;
+    return writeJson(storage, PERSIST_KEYS.sim(symbol), {
+      persistVersion: PERSIST_VERSION, symbol, lastMs: st.lastMs, lastPrice: st.lastPrice,
+      seed: finite(st.seed) ? st.seed : 7, savedAtMs: nowMs
+    });
+  }
+
+  return {
+    createDelayedMarketSession, createPaperAccountStore, ACCOUNT_BUCKETS, SIZE_STEP,
+    PERSIST_VERSION, PERSIST_KEYS,
+    savePersistedAccount, loadPersistedAccount, persistedAccountMeta, clearPersistedAccount,
+    loadPrefs, savePrefs, loadDrawings, saveDrawings, loadSimState, saveSimState
+  };
 })();
 if (typeof module !== 'undefined') module.exports = Tr001DelayedSession;
 if (typeof globalThis !== 'undefined') globalThis.Tr001DelayedSession = Tr001DelayedSession;

@@ -248,6 +248,12 @@ const Tr001InteractiveChart = (() => {
       scheduleSync();
     }
 
+    function notifyDrawings() {
+      if (typeof callbacks.onDrawingsChange === 'function') {
+        try { callbacks.onDrawingsChange(state.symbol, state.drawings.slice()); } catch (_) { /* ignore */ }
+      }
+    }
+
     function undoDrawing() {
       if (state.pendingPoint) {
         state.pendingPoint = null;
@@ -255,11 +261,20 @@ const Tr001InteractiveChart = (() => {
       } else if (state.drawings.length) {
         state.drawings.pop();
       }
+      notifyDrawings();
       scheduleSync();
     }
 
     function clearDrawings() {
       state.drawings = [];
+      state.pendingPoint = null;
+      state.hoverPoint = null;
+      notifyDrawings();
+      scheduleSync();
+    }
+
+    function setDrawings(list) {
+      state.drawings = Array.isArray(list) ? list.map(d => JSON.parse(JSON.stringify(d))) : [];
       state.pendingPoint = null;
       state.hoverPoint = null;
       scheduleSync();
@@ -321,6 +336,7 @@ const Tr001InteractiveChart = (() => {
       if (!pt) return;
       if (state.tool === 'hline') {
         state.drawings.push({ type: 'hline', price: pt.price });
+        notifyDrawings();
         setTool('cursor');
         return;
       }
@@ -339,6 +355,7 @@ const Tr001InteractiveChart = (() => {
         });
         state.pendingPoint = null;
         state.hoverPoint = null;
+        notifyDrawings();
         setTool('cursor');
       }
     });
@@ -457,6 +474,24 @@ const Tr001InteractiveChart = (() => {
       return roundPrice(Math.max(tick, p));
     }
 
+    function makeClearLevelBtn(pos, kind, tagNum) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'lwc-level-clear lwc-level-clear-' + kind;
+      b.dataset.clearLevel = kind;
+      b.dataset.posId = pos.id;
+      const name = kind === 'tp' ? 'Take Profit' : 'Stop Loss';
+      b.title = 'Remove ' + name + ' for ' + tagNum + ' (run with no ' + (kind === 'tp' ? 'TP' : 'SL') + ')';
+      b.setAttribute('aria-label', 'Remove ' + name + ' for position ' + tagNum);
+      b.textContent = '×';
+      b.addEventListener('pointerdown', e => e.stopPropagation());
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (typeof callbacks.onClearLevel === 'function') callbacks.onClearLevel({ positionId: pos.id, kind });
+      });
+      return b;
+    }
+
     function renderOrdersOverlay() {
       const rect = stage.getBoundingClientRect();
       const plotH = Math.max(0, rect.height - 28); // leave bottom time axis clear
@@ -554,7 +589,7 @@ const Tr001InteractiveChart = (() => {
         const activeTp = (state.drag && state.drag.posId === pos.id && state.drag.kind === 'tp')
           ? state.drag.price
           : pos.target;
-        const yTp = candleSeries.priceToCoordinate(activeTp);
+        const yTp = Number.isFinite(activeTp) ? candleSeries.priceToCoordinate(activeTp) : null;
         if (yTp !== null && Number.isFinite(yTp)) {
           const clampedY = Math.max(18, Math.min(plotH - 18, yTp));
           const tpPnl = projectedPnl(pos, activeTp);
@@ -577,8 +612,9 @@ const Tr001InteractiveChart = (() => {
           handle.title = 'Drag up or down to move Take Profit';
           handle.textContent = '⇅ TP ' + tagNum + '  ' + fmtPrice(activeTp) + '  (' + fmtMoneySigned(tpPnl) + ')';
           handle.addEventListener('pointerdown', (e) => startDrag(e, pos, 'tp'));
+          const tpClear = makeClearLevelBtn(pos, 'tp', tagNum);
 
-          row.append(line, handle);
+          row.append(line, handle, tpClear);
           frag.appendChild(row);
         }
 
@@ -586,7 +622,7 @@ const Tr001InteractiveChart = (() => {
         const activeSl = (state.drag && state.drag.posId === pos.id && state.drag.kind === 'sl')
           ? state.drag.price
           : pos.stop;
-        const ySl = candleSeries.priceToCoordinate(activeSl);
+        const ySl = Number.isFinite(activeSl) ? candleSeries.priceToCoordinate(activeSl) : null;
         if (ySl !== null && Number.isFinite(ySl)) {
           const clampedY = Math.max(18, Math.min(plotH - 18, ySl));
           const slPnl = projectedPnl(pos, activeSl);
@@ -609,8 +645,9 @@ const Tr001InteractiveChart = (() => {
           handle.title = 'Drag up or down to move Stop Loss';
           handle.textContent = '⇅ SL ' + tagNum + '  ' + fmtPrice(activeSl) + '  (' + fmtMoneySigned(slPnl) + ')';
           handle.addEventListener('pointerdown', (e) => startDrag(e, pos, 'sl'));
+          const slClear = makeClearLevelBtn(pos, 'sl', tagNum);
 
-          row.append(line, handle);
+          row.append(line, handle, slClear);
           frag.appendChild(row);
         }
       }
@@ -701,7 +738,6 @@ const Tr001InteractiveChart = (() => {
         }
       });
       if (changed) {
-        state.drawings = [];
         state.pendingPoint = null;
         state.hoverPoint = null;
         state.hasFitted = false;
@@ -781,6 +817,7 @@ const Tr001InteractiveChart = (() => {
       undoDrawing,
       clearDrawings,
       getDrawings: () => state.drawings.slice(),
+      setDrawings,
       resize: syncSizes,
       destroy
     };

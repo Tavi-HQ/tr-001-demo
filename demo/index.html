@@ -58,6 +58,11 @@
         <div id="tv-widget" class="tv-widget"></div>
         <p class="tv-attribution-line"><a id="tv-attribution" href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noopener nofollow">Powered by TradingView Lightweight Charts</a> · <span id="tv-status" class="muted"></span></p>
       </div>
+      <div id="away-banner" class="away-banner" role="status" hidden>
+        <span class="away-banner-icon" aria-hidden="true">⏱</span>
+        <span id="away-banner-text"></span>
+        <button id="away-banner-dismiss" class="away-banner-dismiss" type="button" aria-label="Dismiss while you were away summary">×</button>
+      </div>
       <section id="live-positions-bar" class="lp-bar" aria-labelledby="lp-title">
         <div class="lp-header">
           <div class="lp-title-wrap">
@@ -140,6 +145,11 @@
         <button id="paper-close" class="secondary" type="button" disabled>Close paper position</button>
       </div>
       <p id="paper-status" class="muted" role="status">Manual paper orders only · 1% risk sizing · simulated fills at last price.</p>
+      <div class="reset-demo-row">
+        <button id="reset-demo-account" class="secondary reset-demo-btn" type="button">Reset Demo Account</button>
+        <span id="reset-demo-confirm" class="reset-demo-confirm" hidden>Reset this $5,000 paper account? Open trades, balance, and history for this account will be cleared. <button id="reset-demo-yes" type="button">Yes, reset</button> <button id="reset-demo-no" class="secondary" type="button">Cancel</button></span>
+        <span class="muted reset-demo-note">Your trades, balance, TP/SL, and drawings are saved automatically — closing or reloading the tab never loses anything.</span>
+      </div>
       <div class="table-scroll"><table class="lm-table"><thead><tr><th>Symbol</th><th>Side</th><th>Size</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Reason</th></tr></thead><tbody id="lm-trades"></tbody></table></div>
     </section>
   </div>

@@ -49,8 +49,75 @@
     tvLoadedKey: null,
     // Two strictly separate in-memory paper accounts: 'market' and 'simulated-demo'.
     // Survives timeframe, symbol, asset-class, and Offline Replay switches.
-    accounts: DelayedSession.createPaperAccountStore()
+    accounts: DelayedSession.createPaperAccountStore(),
+    drawingsBySymbol: {},
+    hiddenAtMs: null,
+    hiddenForMs: 0,
+    prevSavedAtMs: { market: null, 'simulated-demo': null },
+    catchupBusy: false,
+    awayBanner: null
   };
+
+  // ---------- localStorage persistence (versioned, safe parse, separate market / simulated-demo buckets) ----------
+  const store = (() => { try { return window.localStorage; } catch (_) { return null; } })();
+  const DS = DelayedSession;
+  function applyPendingReset(bucket) {
+    if (!freshBuckets.has(bucket)) return;
+    freshBuckets.delete(bucket);
+    ui.accounts.clear(bucket);
+  }
+  function restoreAccountsFromStorage() {
+    for (const b of ['market', 'simulated-demo']) {
+      try { const m = DS.persistedAccountMeta(b, store); if (m) ui.prevSavedAtMs[b] = m.savedAtMs; } catch (_) {}
+    }
+    for (const bucket of ['market', 'simulated-demo']) {
+      try {
+        const acct = DS.loadPersistedAccount(bucket, store);
+        if (!acct) continue;
+        // Dry-restore into a throwaway session so a damaged payload can never break startup.
+        const probe = DelayedSession.createDelayedMarketSession(bucket === 'market'
+          ? { symbol: 'BTC-USD', sessionMode: 'market', accountState: acct }
+          : { symbol: 'SPY', sessionMode: 'simulated-demo', targetDelayMs: 0, accountState: acct });
+        probe.destroy();
+        ui.accounts.save(bucket, acct);
+      } catch (_) { /* corrupt/mismatched payload ignored */ }
+    }
+  }
+  function saveAccountBucket(bucket, acct, nowMs = Date.now()) {
+    if (!acct) return;
+    try { DS.savePersistedAccount(bucket, acct, store, nowMs); } catch (_) { /* ignore */ }
+  }
+  function savePrefsNow() {
+    const amt = readAmountSafe();
+    const prefs = { assetClass: ui.assetClass, symbol: ui.symbol, timeframe: ui.timeframe, threshold: ui.threshold, lastSeenMs: Date.now() };
+    if (Number.isFinite(amt) && amt > 0) prefs.amount = amt;
+    try { DS.savePrefs(prefs, store); } catch (_) { /* ignore */ }
+  }
+  function readAmountSafe() {
+    const el = $('qt-amount') || $('ledger-amount');
+    if (!el) return NaN;
+    return Number(String(el.value).trim());
+  }
+  function saveSimStateNow() {
+    if (!ui.session || ui.sessionMode !== 'simulated-demo') return;
+    const snap = ui.session.getSnapshot();
+    if (!snap || !Number.isFinite(snap.lastPrice)) return;
+    try { DS.saveSimState(ui.symbol, { lastMs: Date.now(), lastPrice: snap.lastPrice, seed: 7 }, store); } catch (_) { /* ignore */ }
+  }
+  function persistAll() {
+    if (ui.session && typeof ui.session.exportAccountState === 'function') {
+      const acct = ui.session.exportAccountState();
+      ui.accounts.save(ui.sessionMode, acct);
+      saveAccountBucket(ui.sessionMode, acct);
+    }
+    saveSimStateNow();
+    savePrefsNow();
+    if (ui.chart && typeof ui.chart.getDrawings === 'function') {
+      const d = ui.chart.getDrawings();
+      ui.drawingsBySymbol[ui.symbol] = d;
+      try { DS.saveDrawings(ui.symbol, d, store); } catch (_) { /* ignore */ }
+    }
+  }
 
   const sym = () => Feed.getSymbol(ui.symbol);
   const fmtP = p => Number.isFinite(p) ? p.toFixed(sym().digits) : '—';
@@ -93,18 +160,37 @@
           const s = currentSnapshot();
           renderLivePositionsBar(s);
           renderLedger(s);
+          persistAll();
         }
       },
       onClosePosition: (positionId) => {
         closePaper('Closed from chart', positionId);
+      },
+      onClearLevel: ({ positionId, kind }) => clearLevel(positionId, kind),
+      onDrawingsChange: (symbol, drawings) => {
+        const key = symbol || ui.symbol;
+        ui.drawingsBySymbol[key] = drawings;
+        try { DS.saveDrawings(key, drawings, store); } catch (_) { /* ignore */ }
       }
     });
+    // Restore saved drawings for the current symbol.
+    try {
+      const saved = ui.drawingsBySymbol[ui.symbol] || DS.loadDrawings(ui.symbol, store);
+      if (saved && saved.length) { ui.drawingsBySymbol[ui.symbol] = saved; ui.chart.setDrawings(saved); }
+    } catch (_) { /* ignore */ }
     return ui.chart;
   }
 
+  let chSymbolShown = null;
   function renderChart(snap) {
     const ch = ensureInteractiveChart();
     if (!ch || !snap) return;
+    if (chSymbolShown !== null && chSymbolShown !== ui.symbol) {
+      const saved = ui.drawingsBySymbol[ui.symbol] || DS.loadDrawings(ui.symbol, store);
+      ui.drawingsBySymbol[ui.symbol] = saved || [];
+      ch.setDrawings(saved || []);
+    }
+    chSymbolShown = ui.symbol;
     ch.setSymbol({ symbol: ui.symbol, digits: sym().digits, timeframe: ui.timeframe });
     ch.setData({
       bars: snap.bars || [],
@@ -340,13 +426,14 @@
   }
   for (const el of amountInputs()) {
     el.addEventListener('input', () => syncAmount(el));
-    el.addEventListener('change', () => syncAmount(el));
+    el.addEventListener('change', () => { syncAmount(el); savePrefsNow(); });
   }
   for (const b of document.querySelectorAll('.qt-preset')) {
     b.addEventListener('click', () => {
       const v = b.dataset.amount;
       for (const el of amountInputs()) el.value = v;
       updateAmountHelp();
+      savePrefsNow();
     });
   }
   function pnlStatusLabel(un) {
@@ -357,6 +444,32 @@
 
   function fmtSignedMoney(n) {
     return (n > 0 ? '+$' : n < 0 ? '-$' : '$') + Math.abs(n).toFixed(2);
+  }
+
+  function levelClearBtn(positionId, kind) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'lp-lvl-clear';
+    b.dataset.clearLevel = kind;
+    b.dataset.posId = positionId;
+    b.title = kind === 'tp' ? 'Remove Take Profit (run with no TP)' : 'Remove Stop Loss (run with no SL)';
+    b.setAttribute('aria-label', b.title);
+    b.textContent = '×';
+    b.addEventListener('click', () => clearLevel(positionId, kind));
+    return b;
+  }
+  function clearLevel(positionId, kind) {
+    if (!ui.session) return;
+    const req = { positionId };
+    if (kind === 'tp') req.clearTarget = true; else req.clearStop = true;
+    const res = ui.session.updateOpenPositionLevels(req);
+    if (res.ok) {
+      const p = res.position;
+      setStatuses('#' + (p.num || 1) + ' ' + p.direction + ': ' + (kind === 'tp' ? 'Take Profit' : 'Stop Loss') + ' removed — this trade keeps running without it.');
+      if ($('qt-status')) $('qt-status').dataset.kind = 'ok';
+    }
+    persistAll();
+    renderAll();
   }
 
   function renderLivePositionsBar(snap) {
@@ -424,11 +537,14 @@
       mid.className = 'lp-row-levels';
       const tpEl = document.createElement('span');
       tpEl.className = 'lp-lvl lp-tp';
-      tpEl.textContent = 'TP ' + p.target.toFixed(digits);
+      tpEl.textContent = Number.isFinite(p.target) ? 'TP ' + p.target.toFixed(digits) : 'TP none';
       const slEl = document.createElement('span');
       slEl.className = 'lp-lvl lp-sl';
-      slEl.textContent = 'SL ' + p.stop.toFixed(digits);
-      mid.append(tpEl, slEl);
+      slEl.textContent = Number.isFinite(p.stop) ? 'SL ' + p.stop.toFixed(digits) : 'SL none';
+      mid.append(tpEl);
+      if (Number.isFinite(p.target)) mid.append(levelClearBtn(p.id, 'tp'));
+      mid.append(slEl);
+      if (Number.isFinite(p.stop)) mid.append(levelClearBtn(p.id, 'sl'));
 
       const right = document.createElement('div');
       right.className = 'lp-row-right';
@@ -540,6 +656,7 @@
       statusEl.textContent = 'Paper ' + p.direction + ' opened @ ' + fmtP(p.entry) + amtTxt + ' (as-of ' + fmtUtcShort(p.openedAt) + ', risk ≈ ' + fmtMoney(p.riskAtStop) + '). Simulated only.' + fillTxt;
     }
     if ($('qt-status')) { $('qt-status').textContent = statusEl.textContent; $('qt-status').dataset.kind = res.ok ? 'ok' : 'blocked'; }
+    persistAll();
     renderAll();
   }
 
@@ -557,6 +674,7 @@
       statusEl.textContent = 'Paper #' + (t.num || 1) + ' ' + t.direction + ' closed (' + t.reason + ') @ ' + fmtP(t.exit) + ' · P&L ' + fmtSignedMoney(t.pnl) + '.';
     }
     if ($('qt-status')) { $('qt-status').textContent = statusEl.textContent; $('qt-status').dataset.kind = res.ok ? 'ok' : 'blocked'; }
+    persistAll();
     renderAll();
   }
 
@@ -569,8 +687,11 @@
   // Persist the current session's paper account into its own bucket before the session goes away.
   function persistAccount() {
     if (ui.session && typeof ui.session.exportAccountState === 'function') {
-      ui.accounts.save(ui.sessionMode, ui.session.exportAccountState());
+      const acct = ui.session.exportAccountState();
+      ui.accounts.save(ui.sessionMode, acct);
+      saveAccountBucket(ui.sessionMode, acct);
     }
+    saveSimStateNow();
   }
   function destroySession() {
     persistAccount();
@@ -580,10 +701,110 @@
     ui.lastCompletedCount = -1;
   }
 
+  // ---------- "While you were away" chronological catch-up ----------
+  function fmtDur(ms) {
+    const m = Math.round(ms / 60000);
+    if (m < 1) return Math.max(1, Math.round(ms / 1000)) + 's';
+    if (m < 60) return m + 'm';
+    const h = Math.floor(m / 60);
+    if (h < 48) return h + 'h' + (m % 60 ? ' ' + (m % 60) + 'm' : '');
+    return Math.floor(h / 24) + 'd ' + (h % 24) + 'h';
+  }
+  function renderAwayBanner() {
+    const el = $('away-banner');
+    if (!el) return;
+    if (!ui.awayBanner) { el.hidden = true; return; }
+    el.hidden = false;
+    $('away-banner-text').textContent = ui.awayBanner;
+  }
+  function buildAwayText(summary, awayMs, note) {
+    const parts = [];
+    for (const c of summary.closed) {
+      parts.push('1 trade closed (' + fmtSignedMoney(c.pnl) + ' ' + c.exitKind + ' hit on ' + c.symbol + ' ' + c.direction +
+        (c.bothTouchedSameCandle ? ', stop counted first' : '') + ')');
+    }
+    for (const o of summary.stillOpen) {
+      const un = Number.isFinite(o.unrealizedPnl) ? o.unrealizedPnl : 0;
+      const lbl = un > 0 ? 'IN THE GREEN' : un < 0 ? 'IN THE RED' : 'FLAT';
+      const lv = [];
+      if (!Number.isFinite(o.stop)) lv.push('no SL');
+      if (!Number.isFinite(o.target)) lv.push('no TP');
+      parts.push('1 trade still open (' + o.symbol + ' ' + o.direction + ' · ' + lbl + ' ' + fmtSignedMoney(un) + (lv.length ? ' · ' + lv.join(', ') : '') + ')');
+    }
+    return 'While you were away (' + fmtDur(awayMs) + '): ' + parts.join(' · ') + (note ? ' · ' + note : '');
+  }
+
+  /**
+   * Run catch-up for the CURRENT session if it holds restored open positions.
+   * trigger: 'load' (page load / tab reopen) or 'visible' (tab visible again after >5s hidden).
+   */
+  async function runAwayCatchUp(gen, trigger) {
+    if (!ui.session || gen !== ui.generation || ui.catchupBusy) return null;
+    const before = ui.session.getSnapshot();
+    const open = before.ledger.openPositions || [];
+    if (!open.length) return null;
+    ui.catchupBusy = true;
+    try {
+      const now = Date.now();
+      // Wall-clock time the user was actually away = now - last time this account was saved
+      // (saved every second while open and on tab close/hide). Exchange-time lag (20s delay) never counts as "away".
+      const wallAwayMs = trigger === 'visible'
+        ? (Number.isFinite(ui.hiddenForMs) ? ui.hiddenForMs : 0)
+        : (Number.isFinite(ui.prevSavedAtMs[ui.sessionMode]) ? Math.max(0, now - ui.prevSavedAtMs[ui.sessionMode]) : 0);
+      const awayLongEnough = trigger === 'visible' || wallAwayMs >= 5000;
+      let bars = [];
+      let intervalMs;
+      let awayMs = 0;
+      if (ui.sessionMode === 'simulated-demo') {
+        const sim = DS.loadSimState(ui.symbol, store);
+        if (!sim) return null;
+        awayMs = Math.max(wallAwayMs, now - sim.lastMs);
+        if (now - sim.lastMs < 5000 && !awayLongEnough) return null;
+        const g = Feed.generateElapsedSimulatedBars({ symbol: ui.symbol, fromMs: sim.lastMs, toMs: now, startPrice: sim.lastPrice, seed: sim.seed, maxBars: 500 });
+        bars = g.bars;
+        intervalMs = g.intervalMs;
+        // Continue the simulated stream from the caught-up price so the chart reflects elapsed time.
+        if (bars.length && Number.isFinite(g.endPrice)) {
+          ui.session.ingestTick({ symbol: ui.symbol, price: g.endPrice, size: 0, timeMs: now, simulated: true }, now);
+          if (ui.simTicker) ui.simTicker = Feed.createSimulatedTicker({ symbol: ui.symbol, startPrice: g.endPrice, seed: 7, startMs: now });
+        }
+      } else {
+        const mine = open.filter(p => p.symbol === ui.symbol);
+        if (!mine.length) return null;
+        const evals = mine.map(p => Number.isFinite(p.lastEvaluatedMs) ? p.lastEvaluatedMs : p.openedAtMs).filter(Number.isFinite);
+        if (!evals.length) return null;
+        const from = Math.min(...evals);
+        awayMs = wallAwayMs;
+        const res = await Feed.fetchCryptoHistoryRange({ symbol: ui.symbol, startMs: from, endMs: now });
+        if (gen !== ui.generation || !ui.session) return null;
+        if (res.unavailable) {
+          ui.awayBanner = 'While you were away (' + fmtDur(awayMs) + '): price history unavailable — your open trades were kept exactly as saved.';
+          renderAwayBanner();
+          return null;
+        }
+        bars = res.bars;
+        intervalMs = res.intervalMs;
+      }
+      const summary = ui.session.reconcileAwayBars({ bars, nowMs: Date.now(), intervalMs });
+      if (!summary || !summary.ok) return null;
+      persistAll();
+      // Banner only when (a) a saved position closed while away, or (b) the user was really away >= 5s with open positions.
+      if (summary.closed.length || (awayLongEnough && summary.stillOpen.length)) {
+        ui.awayBanner = buildAwayText(summary, Math.max(awayMs, wallAwayMs));
+        renderAwayBanner();
+      }
+      renderAll();
+      return summary;
+    } finally {
+      ui.catchupBusy = false;
+    }
+  }
+
   // Explicit Simulated Demo Stream: only for stocks/forex/E-mini futures with NO configured live adapter.
   // Separate session (sessionMode 'simulated-demo'), zero delay, every bar/tick tagged simulated: true.
   function startSimulatedDemo(gen) {
     const now = Date.now();
+    applyPendingReset('simulated-demo');
     ui.session = DelayedSession.createDelayedMarketSession({
       symbol: ui.symbol,
       timeframe: ui.timeframe,
@@ -610,6 +831,7 @@
       ui.session.ingestTick({ ...t, timeMs: Date.now(), simulated: true }, Date.now());
     }, 1000);
     renderAll();
+    runAwayCatchUp(gen, 'load');
   }
 
   async function startFeed() {
@@ -619,6 +841,7 @@
     ui.sessionMode = choice.sessionMode;
     updateTopBanner();
     if (choice.sessionMode === 'simulated-demo') { startSimulatedDemo(gen); return; }
+    applyPendingReset('market');
     ui.session = DelayedSession.createDelayedMarketSession({
       symbol: ui.symbol,
       timeframe: ui.timeframe,
@@ -667,6 +890,8 @@
     }
 
     renderAll();
+    await runAwayCatchUp(gen, 'load');
+    if (gen !== ui.generation || !ui.session) return;
     if (ui.mode !== 'live') return;
 
     ui.stream = Feed.openStream({ symbol: ui.symbol, allowSyntheticFallback: false }, {
@@ -705,6 +930,27 @@
       renderSignalActions(snap);
     }
   }, 250);
+
+  // Persist trading state continuously (tick evaluation) so a sudden tab close loses nothing.
+  setInterval(() => {
+    if (!ui.session || ui.catchupBusy) return;
+    persistAccount();
+  }, 1000);
+
+  // Save immediately on tab close / navigation / hide; catch up when returning after >5s hidden.
+  window.addEventListener('beforeunload', persistAll);
+  window.addEventListener('pagehide', persistAll);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      ui.hiddenAtMs = Date.now();
+      persistAll();
+    } else if (document.visibilityState === 'visible') {
+      const hiddenFor = ui.hiddenAtMs !== null ? Date.now() - ui.hiddenAtMs : 0;
+      ui.hiddenAtMs = null;
+      ui.hiddenForMs = hiddenFor;
+      if (hiddenFor > 5000 && ui.mode === 'live') runAwayCatchUp(ui.generation, 'visible');
+    }
+  });
 
   // ---------- Interactive Lightweight Charts setup ----------
   function renderTradingView() {
@@ -772,12 +1018,12 @@
   $('live-asset').addEventListener('change', e => {
     const snap = currentSnapshot();
     if (snap && snap.ledger.position) { $('paper-status').textContent = 'Close the open paper position before switching markets. Your open trade and paper account are unchanged.'; e.target.value = ui.assetClass; return; }
-    ui.assetClass = e.target.value; fillSymbols(); startFeed(); renderTradingView();
+    ui.assetClass = e.target.value; fillSymbols(); startFeed(); renderTradingView(); savePrefsNow();
   });
   $('live-symbol').addEventListener('change', e => {
     const snap = currentSnapshot();
     if (snap && snap.ledger.position) { $('paper-status').textContent = 'Close the open paper position before switching symbols. Your open trade and paper account are unchanged.'; e.target.value = ui.symbol; return; }
-    ui.symbol = e.target.value; startFeed(); renderTradingView();
+    ui.symbol = e.target.value; startFeed(); renderTradingView(); savePrefsNow();
   });
   $('live-timeframe').addEventListener('change', e => {
     const snap = currentSnapshot();
@@ -786,7 +1032,7 @@
       e.target.value = ui.timeframe;
       return;
     }
-    ui.timeframe = e.target.value; startFeed(); renderTradingView();
+    ui.timeframe = e.target.value; startFeed(); renderTradingView(); savePrefsNow();
     $('paper-status').textContent = 'Timeframe switched to ' + ui.timeframe + '. Paper account balance, realized P&L, and risk locks are preserved.';
   });
   $('live-threshold').addEventListener('change', e => {
@@ -794,6 +1040,7 @@
     e.target.value = String(ui.threshold);
     if (ui.session) ui.session.setThreshold(ui.threshold);
     renderAll();
+    savePrefsNow();
   });
   $('clear-selection').addEventListener('click', () => { ui.selected = null; renderAll(); });
   $('paper-order-signal').addEventListener('click', () => {
@@ -841,12 +1088,62 @@
   });
   if ($('lp-close-all')) $('lp-close-all').addEventListener('click', () => closePaper('Close all', undefined, true));
 
+  if ($('away-banner-dismiss')) $('away-banner-dismiss').addEventListener('click', () => { ui.awayBanner = null; renderAwayBanner(); });
+
   globalThis.Tr001LiveUI = {
     getSnapshot: currentSnapshot,
-    getChart: () => ui.chart
+    getChart: () => ui.chart,
+    persistAll,
+    runAwayCatchUp: () => runAwayCatchUp(ui.generation, 'visible')
   };
 
+  // ---------- Reset Demo Account (explicit, confirmed) ----------
+  function setupResetButton() {
+    const btn = $('reset-demo-account');
+    if (!btn) return;
+    const confirmBox = $('reset-demo-confirm');
+    const yes = $('reset-demo-yes');
+    const no = $('reset-demo-no');
+    btn.addEventListener('click', () => { if (confirmBox) confirmBox.hidden = false; });
+    if (no) no.addEventListener('click', () => { if (confirmBox) confirmBox.hidden = true; });
+    if (yes) yes.addEventListener('click', () => {
+      const bucket = ui.sessionMode;
+      try { DS.clearPersistedAccount(bucket, store); } catch (_) {}
+      // Drop the in-memory bucket by saving a fresh account below after restart.
+      stopStream();
+      if (ui.session) { ui.session.destroy(); ui.session = null; }
+      // Restart with a fresh $5,000 account for THIS bucket only (the other bucket is untouched).
+      freshBuckets.add(bucket);
+      if (confirmBox) confirmBox.hidden = true;
+      ui.awayBanner = null; renderAwayBanner();
+      startFeed();
+      $('paper-status').textContent = 'Demo account reset to $5,000 (' + (bucket === 'market' ? 'Market (Paper)' : 'Simulated Demo Stream') + ' account).';
+    });
+  }
+  const freshBuckets = new Set();
+
   // init
+  restoreAccountsFromStorage();
+  try {
+    const prefs = DS.loadPrefs(store);
+    if (prefs) {
+      if (prefs.assetClass) ui.assetClass = prefs.assetClass;
+      if (prefs.timeframe) ui.timeframe = prefs.timeframe;
+      if (prefs.symbol) {
+        try {
+          const si = Feed.getSymbol(prefs.symbol);
+          if (si && (!prefs.assetClass || si.assetClass === prefs.assetClass)) { ui.symbol = prefs.symbol; ui.assetClass = si.assetClass; }
+        } catch (_) { /* unknown symbol ignored */ }
+      }
+      if (Number.isFinite(prefs.threshold)) ui.threshold = Threshold.clampThreshold(prefs.threshold);
+      if (Number.isFinite(prefs.amount) && prefs.amount > 0) {
+        for (const el of [$('qt-amount'), $('ledger-amount')]) if (el) el.value = String(prefs.amount);
+      }
+    }
+  } catch (_) { /* ignore */ }
+  if ($('live-asset')) $('live-asset').value = ui.assetClass;
+  if ($('live-timeframe')) $('live-timeframe').value = ui.timeframe;
+  setupResetButton();
   const thBounds = Threshold.uiThresholdBounds();
   $('live-threshold').min = String(thBounds.min); $('live-threshold').max = String(thBounds.max);
   $('live-threshold').value = String(ui.threshold);
