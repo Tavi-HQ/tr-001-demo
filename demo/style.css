@@ -384,3 +384,13 @@ button,.qt-preset{touch-action:manipulation}
 .shell{position:relative;z-index:1}
 .panel{background:rgba(24,24,32,.91)}
 header{background:radial-gradient(ellipse at 88% -12%,rgba(156,96,62,.92),rgba(66,37,55,.92) 37%,rgba(25,23,33,.92) 77%)}
+
+/* ---- Cago6Trading wordmark fills the header box (layout polish) ---- */
+#top{container-type:inline-size}
+#top>div{width:100%}
+#top h1.brand-title{text-align:center;margin:.35rem 0 .45rem;padding:.08em 0 .14em}
+.brand-wordmark{display:block;width:100%;text-align:center;font-size:clamp(3.1rem,14.6cqi,11.5rem);letter-spacing:.06em;line-height:1.12;padding:.04em .1em .1em .04em;white-space:nowrap}
+#top>div>p{text-align:center}
+#top .tag{display:block;width:fit-content;margin:0 auto}
+@supports not (font-size:1cqi){.brand-wordmark{font-size:clamp(3.1rem,13.9vw,11.5rem)}}
+@media (max-width:500px){.brand-wordmark{letter-spacing:.04em}}
