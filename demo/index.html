@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Trading Studio</title>
 <link rel="stylesheet" href="style.css">
-<script defer src="../src/threshold.js"></script><script defer src="../src/position-sizing.js"></script><script defer src="../src/risk-drawdown.js"></script><script defer src="../src/replay-ledger.js"></script><script defer src="../src/fvg-adapter.js"></script><script defer src="../fixtures/offline-replay-sample.cjs"></script><script defer src="engine.js"></script><script defer src="app.js"></script><script defer src="../src/multi-strategy.js"></script><script defer src="../src/live-feed.js"></script><script defer src="../src/delayed-market-session.js"></script><script defer src="vendor/lightweight-charts.standalone.production.js"></script><script defer src="tv-interactive-chart.js"></script><script defer src="offline-replay-ui.js"></script><script defer src="live-trading-ui.js"></script>
+<script defer src="../src/threshold.js"></script><script defer src="../src/position-sizing.js"></script><script defer src="../src/risk-drawdown.js"></script><script defer src="../src/replay-ledger.js"></script><script defer src="../src/fvg-adapter.js"></script><script defer src="../fixtures/offline-replay-sample.cjs"></script><script defer src="engine.js"></script><script defer src="app.js"></script><script defer src="../src/multi-strategy.js"></script><script defer src="../src/live-feed.js"></script><script defer src="../src/delayed-market-session.js"></script><script defer src="../src/hourly-signals.js"></script><script defer src="vendor/lightweight-charts.standalone.production.js"></script><script defer src="tv-interactive-chart.js"></script><script defer src="offline-replay-ui.js"></script><script defer src="live-trading-ui.js"></script>
 </head>
 <body>
 <div class="shell">
@@ -83,7 +83,8 @@
     <aside class="panel signals-panel" aria-labelledby="signals-title">
       <details class="signals-details" open>
         <summary><span id="signals-title">Signals</span> <span class="sig-count" id="signals-count">0</span></summary>
-        <p class="muted signals-note">Multi-method signals on completed bars. Tap a signal to see its entry, stop, target, and strategy details — tapping never places an order.</p>
+        <p id="hourly-schedule" class="hourly-schedule" aria-live="off">Hourly signals (:00)</p>
+        <p class="muted signals-note">Signals refresh every hour on the hour. Prior-hour signals that are still valid (stop and target not hit) stay listed as STILL VALID. Multi-method signals on completed bars. Tap a signal to see its entry, stop, target, and strategy details — tapping never places an order.</p>
         <ul id="signals-list" class="signals-list"></ul>
         <div id="signal-actions" class="signal-actions" hidden>
           <p id="selected-signal-text" class="muted"></p>

@@ -368,6 +368,10 @@ button,.qt-preset{touch-action:manipulation}
 .lp-lvl-clear{background:transparent;border:1px solid var(--line);border-radius:6px;color:inherit;cursor:pointer;font-size:.85rem;line-height:1;padding:2px 6px;margin-left:-.25rem;min-height:26px}
 .lwc-level-clear{pointer-events:auto;margin-left:4px;background:#1b1f2e;border:1px solid #4a5168;border-radius:6px;color:#fff;cursor:pointer;font-size:.85rem;line-height:1;padding:3px 7px;min-height:28px}
 
-.guide-dots{display:flex;gap:.45rem;justify-content:center;margin-top:1.1rem}
-.guide-dot{width:9px;height:9px;border-radius:50%;background:#5a4d5e;transition:background .15s,transform .15s}
-.guide-dot.active{background:#e0a98f;transform:scale(1.25)}
+/* ---- Hourly on-the-hour (:00) signal schedule ---- */
+.hourly-schedule{margin:.55rem 0 .35rem;padding:.45rem .6rem;border:1px solid #3d5a52;border-radius:9px;background:#172420;color:#bff0e4;font-size:.8rem;font-weight:650;line-height:1.35}
+.sig-top{align-items:center;gap:.35rem}
+.sig-cycle{margin-left:auto;font-size:.64rem;font-weight:800;letter-spacing:.03em;border-radius:999px;padding:.08rem .45rem;white-space:nowrap;border:1px solid #4a4654;color:#cfc8d6}
+.sig-cycle.fresh{background:#1f4d3d;border-color:#76d8c3;color:#d8fff3}
+.sig-cycle.still-valid{background:#3a3320;border-color:#d8b45a;color:#f6e2a8}
+.signal-item.hourly-fresh{border-color:#3f7d6a}

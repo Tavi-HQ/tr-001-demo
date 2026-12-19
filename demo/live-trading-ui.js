@@ -24,6 +24,7 @@
   const MS = globalThis.Tr001MultiStrategy;
   const Threshold = globalThis.Tr001Threshold;
   const DelayedSession = globalThis.Tr001DelayedSession;
+  const Hourly = globalThis.Tr001HourlySignals;
   if (!Feed || !MS || !Threshold || !DelayedSession) return;
 
   const START_BALANCE = 5000;
@@ -55,7 +56,12 @@
     hiddenForMs: 0,
     prevSavedAtMs: { market: null, 'simulated-demo': null },
     catchupBusy: false,
-    awayBanner: null
+    awayBanner: null,
+    // Hourly on-the-hour (:00) signal feed: newest-first hourly snapshots for the current symbol.
+    hourlyHistory: [],
+    hourlyKey: null,
+    hourlyCycleMs: null,
+    hourlyBusy: false
   };
 
   // ---------- localStorage persistence (versioned, safe parse, separate market / simulated-demo buckets) ----------
@@ -317,30 +323,113 @@
     return s;
   }
 
+  // ---------- Hourly on-the-hour (:00) signal refresh ----------
+  function hourlyKeyNow() { return ui.sessionMode + '|' + ui.symbol + '|' + ui.timeframe; }
+
+  function syncHourlySignals(snap, nowMs = Date.now()) {
+    if (!Hourly) return;
+    const key = hourlyKeyNow();
+    if (ui.hourlyKey !== key) {
+      ui.hourlyKey = key;
+      ui.hourlyHistory = Hourly.loadHourlyHistory(store, ui.sessionMode, ui.symbol, ui.timeframe);
+      ui.hourlyCycleMs = null;
+    }
+    const evaluation = snap && snap.evaluation ? snap.evaluation : null;
+    const res = Hourly.reconcileHourlyHistory({
+      history: ui.hourlyHistory,
+      evaluation,
+      symbol: ui.symbol,
+      timeframe: ui.timeframe,
+      sessionMode: ui.sessionMode,
+      nowMs,
+      bars: snap ? (snap.completedBars || []) : [],
+      lastPrice: snap ? snap.lastPrice : null,
+      timeframeMs: Feed.getTimeframe(ui.timeframe).ms
+    });
+    ui.hourlyHistory = res.history;
+    if (res.refreshed) {
+      Hourly.saveHourlyHistory(store, ui.sessionMode, ui.symbol, ui.timeframe, ui.hourlyHistory, nowMs);
+    }
+    const cur = Hourly.getHourBucketMs(nowMs);
+    ui.hourlyCycleMs = ui.hourlyHistory.some(h => h.cycleHourMs === cur) ? cur : null;
+    if (ui.selected && ui.selected.hourly && !ui.hourlyHistory.some(h => h.signal.id === ui.selected.id)) ui.selected = null;
+  }
+
+  function renderHourlyScheduleBar(nowMs = Date.now()) {
+    const el = $('hourly-schedule');
+    if (!el || !Hourly) return;
+    el.textContent = Hourly.scheduleText(ui.hourlyCycleMs, nowMs);
+    el.dataset.cycle = ui.hourlyCycleMs !== null ? new Date(ui.hourlyCycleMs).toISOString() : '';
+  }
+
+  async function refreshHourlyAtRollover() {
+    if (!Hourly || ui.hourlyBusy || !ui.session || ui.mode !== 'live' || ui.catchupBusy) return;
+    const nowMs = Date.now();
+    const cur = Hourly.getHourBucketMs(nowMs);
+    if (ui.hourlyHistory.some(h => h.cycleHourMs === cur) && ui.hourlyKey === hourlyKeyNow()) return;
+    ui.hourlyBusy = true;
+    const gen = ui.generation;
+    try {
+      if (ui.sessionMode === 'market') {
+        // Re-fetch the latest Coinbase candles (still gated to the 20s delayed cutoff) before re-evaluating.
+        try {
+          const seed = await Feed.seedCandles({ symbol: ui.symbol, timeframe: ui.timeframe, limit: 300, allowSyntheticFallback: false });
+          if (gen !== ui.generation || !ui.session) return;
+          if (!seed.unavailable && seed.bars.length) {
+            ui.session.seedHistory({
+              bars: seed.bars, providerId: seed.provider, providerLabel: seed.providerLabel,
+              providerNativeDelayMs: seed.nativeDelayMs, rightsNote: seed.rightsNote, simulated: false
+            }, Date.now());
+          }
+        } catch (_) { /* keep released candles already in the session */ }
+      } else {
+        ui.session.advanceClock(Date.now());
+      }
+      const snap = currentSnapshot();
+      syncHourlySignals(snap, Date.now());
+      renderSignals(snap); renderBreakdown(snap); renderChart(snap);
+    } finally {
+      ui.hourlyBusy = false;
+    }
+  }
+
+  function hourlyDisplayList(nowMs = Date.now()) {
+    if (!Hourly) return [];
+    return Hourly.decorateHourlyHistory(ui.hourlyHistory, nowMs);
+  }
+
   function renderSignals(snap) {
     const list = $('signals-list');
-    const sigs = snap ? snap.signals : [];
+    syncHourlySignals(snap);
+    renderHourlyScheduleBar();
+    const cycles = hourlyDisplayList();
+    const sigs = cycles.map(c => ({ ...c.signal, _badge: c.cycleBadge, _status: c.cycleStatus, _detail: c.cycleDetail }));
     $('signals-count').textContent = String(sigs.length);
     if (!sigs.length) {
-      const li = document.createElement('li'); li.className = 'muted'; li.textContent = ui.sessionMode === 'simulated-demo' ? 'No multi-method signals (composite ≥ 50) in simulated history yet.' : 'No multi-method signals (composite ≥ 50) in released delayed history yet.';
+      const li = document.createElement('li'); li.className = 'muted';
+      li.textContent = snap && snap.evaluation ? 'Preparing this hour\'s signal…' : (ui.sessionMode === 'simulated-demo' ? 'Waiting for completed simulated bars to build this hour\'s signal…' : 'Waiting for completed delayed bars (≤ cutoff) to build this hour\'s signal…');
       list.replaceChildren(li); renderSignalActions(snap); return;
     }
     list.replaceChildren(...sigs.map(s => {
       const li = document.createElement('li');
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'signal-item' + (ui.selected && ui.selected.id === s.id ? ' selected' : '');
+      btn.className = 'signal-item hourly-' + s._status + (ui.selected && ui.selected.id === s.id ? ' selected' : '');
+      btn.dataset.cycle = new Date(s.cycleHourMs).toISOString();
+      btn.dataset.cycleStatus = s._status;
       btn.setAttribute('aria-pressed', String(Boolean(ui.selected && ui.selected.id === s.id)));
       const top = document.createElement('div'); top.className = 'sig-top';
-      const dir = document.createElement('span'); dir.className = 'sig-dir ' + (s.direction === 'Long' ? 'long' : 'short'); dir.textContent = ui.symbol + ' ' + s.direction;
-      const score = document.createElement('span'); score.className = 'sig-score'; score.textContent = s.compositeScore.toFixed(0) + (s.passed ? ' ✓' : '');
-      top.append(dir, score);
+      const dir = document.createElement('span'); dir.className = 'sig-dir ' + (s.direction === 'Long' ? 'long' : s.direction === 'Short' ? 'short' : '');
+      dir.textContent = ui.symbol + ' ' + (s.direction || 'No direction');
+      const cyc = document.createElement('span'); cyc.className = 'sig-cycle ' + s._status; cyc.textContent = s._badge;
+      const score = document.createElement('span'); score.className = 'sig-score'; score.textContent = (Number.isFinite(s.compositeScore) ? s.compositeScore.toFixed(0) : '—') + (s.passed ? ' ✓' : '');
+      top.append(dir, cyc, score);
       const badges = document.createElement('div'); badges.className = 'sig-badges';
-      badges.append(...s.methods.map(badgeFor));
+      badges.append(...(s.methods || []).map(badgeFor));
       const lv = document.createElement('div'); lv.className = 'sig-levels';
       lv.textContent = 'E ' + fmtP(s.entryReference) + ' · SL ' + fmtP(s.plan && s.plan.stop) + ' · TP ' + fmtP(s.plan && s.plan.target) + ' · R:R ' + (s.riskReward ?? '—');
       const time = document.createElement('div'); time.className = 'muted sig-time';
-      time.textContent = (s.signalTimestampUtc || '') + (s.passed ? ' · passes gate' : ' · below gate');
+      time.textContent = s._detail + ' · bar ' + (s.signalTimestampUtc || '') + (s.passed ? ' · passes gate' : ' · below gate');
       btn.append(top, badges, lv, time);
       btn.addEventListener('click', () => selectSignal(s));
       li.append(btn);
@@ -1121,6 +1210,15 @@
     });
   }
   const freshBuckets = new Set();
+
+  // Hourly (:00) schedule: 1-second countdown readout + automatic fresh evaluation when the hour rolls over.
+  setInterval(() => {
+    if (!Hourly) return;
+    renderHourlyScheduleBar();
+    if (ui.mode !== 'live' || !ui.session) return;
+    const nowMs = Date.now();
+    if (!ui.hourlyHistory.some(h => h.cycleHourMs === Hourly.getHourBucketMs(nowMs))) refreshHourlyAtRollover();
+  }, 1000);
 
   // init
   restoreAccountsFromStorage();
