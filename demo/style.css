@@ -375,3 +375,12 @@ button,.qt-preset{touch-action:manipulation}
 .sig-cycle.fresh{background:#1f4d3d;border-color:#76d8c3;color:#d8fff3}
 .sig-cycle.still-valid{background:#3a3320;border-color:#d8b45a;color:#f6e2a8}
 .signal-item.hourly-fresh{border-color:#3f7d6a}
+
+/* ---- Cago6Trading brand wordmark + full-page "6" watermark (site color scheme unchanged) ---- */
+#top h1.brand-title{letter-spacing:normal;line-height:1.15;margin:.5rem 0 .35rem;padding:.1em .12em .16em 0}
+.brand-wordmark{display:inline-block;font-family:'Kaushan Script','Brush Script MT','Segoe Script','Apple Chancery',cursive;font-weight:700;font-style:italic;letter-spacing:.005em;padding-right:.08em;background:linear-gradient(180deg,#fff4d6 0%,#f5d37e 32%,#e8b954 58%,#f7dc93 78%,#c99632 100%);-webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent;filter:drop-shadow(0 2px 1px rgba(0,0,0,.55)) drop-shadow(0 6px 14px rgba(0,0,0,.35))}
+@supports not ((background-clip:text) or (-webkit-background-clip:text)){.brand-wordmark{color:#f5d37e;-webkit-text-fill-color:#f5d37e}}
+.brand-watermark{position:fixed;inset:0;display:grid;place-items:center;pointer-events:none;z-index:0;overflow:hidden;font-family:'Kaushan Script','Brush Script MT','Segoe Script','Apple Chancery',cursive;font-style:italic;font-weight:700;font-size:clamp(24rem,72vmin,56rem);line-height:1;color:rgba(244,198,147,.065);user-select:none}
+.shell{position:relative;z-index:1}
+.panel{background:rgba(24,24,32,.91)}
+header{background:radial-gradient(ellipse at 88% -12%,rgba(156,96,62,.92),rgba(66,37,55,.92) 37%,rgba(25,23,33,.92) 77%)}

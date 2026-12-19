@@ -2,11 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI Trading Studio</title>
+<title>Cago6Trading</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Kaushan+Script&display=swap">
 <link rel="stylesheet" href="style.css">
 <script defer src="../src/threshold.js"></script><script defer src="../src/position-sizing.js"></script><script defer src="../src/risk-drawdown.js"></script><script defer src="../src/replay-ledger.js"></script><script defer src="../src/fvg-adapter.js"></script><script defer src="../fixtures/offline-replay-sample.cjs"></script><script defer src="engine.js"></script><script defer src="app.js"></script><script defer src="../src/multi-strategy.js"></script><script defer src="../src/live-feed.js"></script><script defer src="../src/delayed-market-session.js"></script><script defer src="../src/hourly-signals.js"></script><script defer src="vendor/lightweight-charts.standalone.production.js"></script><script defer src="tv-interactive-chart.js"></script><script defer src="offline-replay-ui.js"></script><script defer src="live-trading-ui.js"></script>
 </head>
 <body>
+<div class="brand-watermark" aria-hidden="true">6</div>
 <div class="shell">
 <div class="offline-demo-banner" id="top-mode-banner" role="note">PAPER / DEMO ONLY — NO REAL ORDERS OR BROKER EXECUTION · $5,000 Simulated Ledger</div>
 <nav aria-label="Workspace"><a href="#top" class="brand"><span aria-hidden="true">◆</span> <span id="welcome">Welcome, Christian</span></a><div><a href="#learning">Learn</a><a href="#journal">Journal</a><a href="#feedback">Feedback</a><button id="open-guide" class="secondary" type="button">App guide</button><button id="open-account" class="secondary" type="button">Demo Profiles</button></div></nav>
@@ -21,7 +23,7 @@
   <button id="back-to-paper" type="button">Return to Demo Account</button>
 </section>
 <div id="paper-view">
-<header id="top"><div><span class="tag">PAPER TRADING · SYNTHETIC DATA</span><h1>Trading workspace<span>.</span></h1><p>Replay chart setups and see why the strategy takes, flags, or skips a trade.</p></div></header>
+<header id="top"><div><span class="tag">PAPER TRADING · SYNTHETIC DATA</span><h1 class="brand-title"><span class="brand-wordmark">Cago6Trading</span></h1><p>Replay chart setups and see why the strategy takes, flags, or skips a trade.</p></div></header>
 <main><div id="paper-access" class="panel" hidden><p>Choose a demo profile to evaluate setups and see its saved journal.</p><button id="paper-sign-in" type="button">Sign In</button></div>
 <div class="chart-mode-toggle account-switch" role="group" aria-label="Chart data mode">
   <button id="mode-live" type="button" aria-pressed="true">Market (Paper)</button>
