@@ -709,7 +709,8 @@ const Tr001LiveFeed = (() => {
     'BTC-USD': 'COINBASE:BTCUSD', 'ETH-USD': 'COINBASE:ETHUSD', 'SOL-USD': 'COINBASE:SOLUSD',
     'SPY': 'AMEX:SPY', 'AAPL': 'NASDAQ:AAPL', 'NVDA': 'NASDAQ:NVDA',
     'EUR-USD': 'FX:EURUSD', 'GBP-USD': 'FX:GBPUSD',
-    'ES': 'CME_MINI:ES1!', 'NQ': 'CME_MINI:NQ1!'
+    // CME blocks CME_MINI:ES1!/NQ1! inside the free embed widget, so use the OANDA index CFDs that track the same markets.
+    'ES': 'OANDA:SPX500USD', 'NQ': 'OANDA:NAS100USD'
   });
   const TRADINGVIEW_INTERVALS = Object.freeze({ '1m': '1', '5m': '5', '15m': '15', '1h': '60' });
   const TRADINGVIEW_SCRIPT = 'https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js';
@@ -736,6 +737,8 @@ const Tr001LiveFeed = (() => {
       backgroundColor: 'rgba(16, 16, 23, 1)',
       gridColor: 'rgba(44, 42, 53, 0.6)',
       hide_side_toolbar: false,
+      hide_top_toolbar: false,
+      withdateranges: true,
       allow_symbol_change: false,
       save_image: false,
       calendar: false,

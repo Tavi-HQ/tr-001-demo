@@ -75,6 +75,7 @@ const Tr001DelayedSession = (() => {
     let lastReceivedWallMs = null;
     let lastReleasedExchangeMs = null;
     let hasReleasedLiveTick = false;
+    let hasReceivedStreamTick = false;
     let lastNowMs = null;
     let cutoffMs = null;
     let feedHealth = 'disconnected'; // 'connected' | 'buffering' | 'stale' | 'disconnected'
@@ -247,7 +248,24 @@ const Tr001DelayedSession = (() => {
       }
     }
 
-    function openInternal(direction, stop, target, sourceLabel, fillPrice, eventMs) {
+    // Manual paper orders may opt in (allowReleasedPriceWhilePaused) to fill at the LAST RELEASED,
+    // cutoff-gated price (e.g. the real Coinbase REST delayed candle close) while the 20s delay buffer
+    // is still warming up, or while the stream is still connecting right after history loaded.
+    // Never while stale or after a lost connection, and never with synthetic substitution.
+    function pausedManualFillAllowed() {
+      if (!fillsPaused) return true;
+      if (lastPrice() === null) return false;
+      if (feedHealth === 'buffering') return true;
+      // Still connecting after the delayed history loaded (never streamed yet): last released candle close is usable.
+      return feedHealth === 'disconnected' && !hasReceivedStreamTick;
+    }
+
+    function floorToStep(v, step) {
+      const n = Math.floor(v / step + 1e-9) * step;
+      return Math.round(n * 1e8) / 1e8;
+    }
+
+    function openInternal(direction, stop, target, sourceLabel, fillPrice, eventMs, amountUsd) {
       if (position) return { ok: false, code: 'POSITION_OPEN', reason: 'A paper position is already open. Close it first.' };
       if (!finite(fillPrice) || fillPrice <= 0) return { ok: false, code: 'NO_PRICE', reason: 'No released price available yet.' };
       const ts = gatedLedgerTs(eventMs);
@@ -261,20 +279,42 @@ const Tr001DelayedSession = (() => {
       if (![stop, target].every(v => finite(v) && v > 0) || !bracket) {
         return { ok: false, code: 'INVALID_BRACKET', reason: 'Current released price is outside the stop/target bracket.' };
       }
-      const sizing = Sizing.sizePosition({
-        accountEquity: balance, riskFraction, entry: fillPrice, stop, direction,
-        instrumentMultiplier: symInfo.multiplier, sizeStep: SIZE_STEP[symInfo.assetClass]
-      });
-      if (!sizing.ok) return { ok: false, code: 'SIZING_REJECTED', reason: 'Sizing rejected: ' + sizing.errors.map(e => e.code).join(', ') };
+      let size, riskAtStop, notionalUsd = null;
+      if (amountUsd !== undefined && amountUsd !== null) {
+        // User-chosen dollar amount (notional exposure): qty = amount / (price * multiplier), floored to size step.
+        const amt = typeof amountUsd === 'string' && amountUsd.trim() !== '' ? Number(amountUsd) : amountUsd;
+        if (!finite(amt) || amt <= 0) return { ok: false, code: 'INVALID_AMOUNT', reason: 'Enter a dollar amount greater than $0.' };
+        const equity = balance;
+        if (amt > equity + 1e-9) return { ok: false, code: 'AMOUNT_EXCEEDS_BALANCE', reason: 'Amount $' + amt.toFixed(2) + ' is more than your available paper balance of $' + equity.toFixed(2) + '.' };
+        // Dollar-amount orders use a fine step for futures so typical amounts ($250-$5,000) can size a
+        // fractional paper contract (0.01 ES is ~ $4,000+ notional; 0.01 NQ exceeds the $5,000 balance).
+        const step = symInfo.assetClass === 'futures' ? 0.000001 : SIZE_STEP[symInfo.assetClass];
+        const unitValue = fillPrice * symInfo.multiplier;
+        size = floorToStep(amt / unitValue, step);
+        if (!(size > 0)) {
+          return { ok: false, code: 'AMOUNT_TOO_SMALL', reason: 'Amount $' + amt.toFixed(2) + ' is too small for ' + symInfo.symbol + ': the minimum size step costs about $' + (step * unitValue).toFixed(2) + '.' };
+        }
+        notionalUsd = Math.round(size * unitValue * 1e8) / 1e8;
+        riskAtStop = Math.round(Math.abs(fillPrice - stop) * size * symInfo.multiplier * 1e8) / 1e8;
+      } else {
+        const sizing = Sizing.sizePosition({
+          accountEquity: balance, riskFraction, entry: fillPrice, stop, direction,
+          instrumentMultiplier: symInfo.multiplier, sizeStep: SIZE_STEP[symInfo.assetClass]
+        });
+        if (!sizing.ok) return { ok: false, code: 'SIZING_REJECTED', reason: 'Sizing rejected: ' + sizing.errors.map(e => e.code).join(', ') };
+        size = sizing.size;
+        riskAtStop = sizing.riskAtStop;
+      }
       position = {
         symbol: symInfo.symbol,
         direction,
         entry: fillPrice,
         stop,
         target,
-        size: sizing.size,
+        size,
         multiplier: symInfo.multiplier,
-        riskAtStop: sizing.riskAtStop,
+        riskAtStop,
+        notionalUsd,
         openedAt: ts,
         openedCutoffUtc: iso(cutoffMs),
         source: sourceLabel
@@ -380,6 +420,7 @@ const Tr001DelayedSession = (() => {
 
       if (st.kind === 'simulated' && isSimulatedDemo) {
         connectionState = 'connected';
+        hasReceivedStreamTick = true;
         if (lastReceivedWallMs === null) lastReceivedWallMs = nowMs;
         statusDetail = st.detail || 'Simulated Demo Stream running (not live market data).';
       } else if (st.kind === 'simulated') {
@@ -417,6 +458,7 @@ const Tr001DelayedSession = (() => {
 
       lastReceivedWallMs = nowMs;
       connectionState = 'connected';
+      hasReceivedStreamTick = true;
       insertPendingTick(tick);
       const st = advanceClock(nowMs);
       return { ok: true, buffered: tick.timeMs > st.cutoffMs, cutoffMs: st.cutoffMs, status: st };
@@ -476,21 +518,35 @@ const Tr001DelayedSession = (() => {
       return getStatus();
     }
 
-    function openPaperOrder({ direction, stop, target, sourceLabel = 'Manual paper order' } = {}, nowMs = lastNowMs ?? Date.now()) {
+    function openPaperOrder({ direction, stop, target, sourceLabel = 'Manual paper order', amountUsd, allowReleasedPriceWhilePaused = false } = {}, nowMs = lastNowMs ?? Date.now()) {
       if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
       if (finite(nowMs)) advanceClock(nowMs);
+      let usedReleasedPriceWhilePaused = false;
       if (fillsPaused) {
-        pausedFillAttempts++;
-        return { ok: false, code: 'FILLS_PAUSED', reason: fillsPausedReason };
+        if (allowReleasedPriceWhilePaused && pausedManualFillAllowed()) {
+          usedReleasedPriceWhilePaused = true;
+        } else {
+          pausedFillAttempts++;
+          return { ok: false, code: 'FILLS_PAUSED', reason: fillsPausedReason };
+        }
       }
       const px = lastPrice();
       const eventMs = lastReleasedExchangeMs !== null ? Math.min(lastReleasedExchangeMs, cutoffMs) : cutoffMs;
-      return openInternal(direction, stop, target, sourceLabel, px, eventMs);
+      const res = openInternal(direction, stop, target, sourceLabel, px, eventMs, amountUsd);
+      if (res.ok) res.filledAtLastReleasedPrice = usedReleasedPriceWhilePaused;
+      return res;
     }
 
-    function closePaperOrder({ reason = 'Manual close' } = {}, nowMs = lastNowMs ?? Date.now()) {
+    function closePaperOrder({ reason = 'Manual close', allowReleasedPriceWhilePaused = false } = {}, nowMs = lastNowMs ?? Date.now()) {
       if (destroyed) return { ok: false, code: 'SESSION_DESTROYED', reason: 'Session has been destroyed.' };
       if (finite(nowMs)) advanceClock(nowMs);
+      if (fillsPaused && allowReleasedPriceWhilePaused && position && pausedManualFillAllowed()) {
+        const pxr = lastPrice();
+        const evMs = lastReleasedExchangeMs !== null ? Math.min(lastReleasedExchangeMs, cutoffMs) : cutoffMs;
+        const r = closeInternal(pxr, reason, evMs);
+        if (r.ok) r.filledAtLastReleasedPrice = true;
+        return r;
+      }
       if (fillsPaused) {
         pausedFillAttempts++;
         return { ok: false, code: 'FILLS_PAUSED', reason: fillsPausedReason };
@@ -591,6 +647,7 @@ const Tr001DelayedSession = (() => {
       lastReceivedWallMs = null;
       lastReleasedExchangeMs = null;
       hasReleasedLiveTick = false;
+      hasReceivedStreamTick = false;
       lastNowMs = null;
       cutoffMs = null;
       feedHealth = 'disconnected';

@@ -22,10 +22,9 @@
 
   const Feed = globalThis.Tr001LiveFeed;
   const MS = globalThis.Tr001MultiStrategy;
-  const ChartLib = globalThis.Tr001LiveChart;
   const Threshold = globalThis.Tr001Threshold;
   const DelayedSession = globalThis.Tr001DelayedSession;
-  if (!Feed || !MS || !ChartLib || !Threshold || !DelayedSession) return;
+  if (!Feed || !MS || !Threshold || !DelayedSession) return;
 
   const START_BALANCE = 5000;
   const DAILY_LOSS_LIMIT = 150;
@@ -59,7 +58,6 @@
   const fmtUtcShort = isoStr => isoStr ? isoStr.replace('T', ' ').replace('Z', ' UTC') : '—';
 
   // ---------- chart ----------
-  ui.chart = ChartLib.createChart($('live-chart'));
 
   function currentSnapshot() {
     return ui.session ? ui.session.getSnapshot() : null;
@@ -79,20 +77,8 @@
     return null;
   }
 
-  function renderChart(snap) {
-    const all = snap ? snap.bars : [];
-    const ev = ui.selected || (snap ? snap.evaluation : null);
-    ui.chart.setData({
-      bars: all,
-      indicators: all.length ? MS.indicatorSeries(all) : null,
-      fvgZones: ev ? ev.overlays.fvgZones : [],
-      liquidityLevels: ev ? ev.overlays.liquidityLevels : null,
-      overlay: currentOverlay(snap),
-      digits: sym().digits,
-      symbol: ui.symbol,
-      timeframe: ui.timeframe
-    });
-  }
+  // The custom AI Strategy canvas chart was removed from the UI; TradingView is the only visible chart.
+  function renderChart(snap) { /* no-op */ }
 
   function formatLag(st) {
     if (st.actualLagSec === null) return '—';
@@ -253,7 +239,14 @@
     $('selected-signal-text').textContent = 'Selected: ' + ui.symbol + ' ' + s.direction + ' · composite ' + s.compositeScore.toFixed(1) +
       ' · entry ' + fmtP(s.entryReference) + ' / stop ' + fmtP(s.plan && s.plan.stop) + ' / target ' + fmtP(s.plan && s.plan.target) +
       '. Clicking a signal only highlights it — nothing is executed.';
-    $('paper-order-signal').disabled = paused || !s.plan || hasPos;
+    // Kept clickable while the feed warms up; the tap itself reports clearly if it cannot fill.
+    $('paper-order-signal').disabled = !s.plan || hasPos;
+    const methods = (s.methods || []).map(m => m.name + ' ' + (m.bias || '') + ' (' + Math.round(m.score) + ')').join(', ');
+    $('selected-signal-text').textContent = 'Selected: ' + ui.symbol + ' ' + s.direction + ' · composite ' + s.compositeScore.toFixed(1) + (s.passed ? ' (passes gate)' : ' (below gate)') +
+      ' · entry ' + fmtP(s.entryReference) + ' / stop ' + fmtP(s.plan && s.plan.stop) + ' / target ' + fmtP(s.plan && s.plan.target) +
+      ' · R:R ' + (s.riskReward ?? '—') + (methods ? ' · strategies: ' + methods : '') +
+      (s.signalTimestampUtc ? ' · bar ' + s.signalTimestampUtc : '') +
+      '. Selecting a signal only shows its details — nothing is executed until you tap Place paper order.';
   }
 
   function selectSignal(s) {
@@ -273,9 +266,12 @@
     $('lm-locks').textContent = 'Daily loss ' + (L.dailyRisk.dailyLossLocked ? 'LOCKED' : 'open') + ' ($' + DAILY_LOSS_LIMIT + ') · Drawdown ' + (L.drawdownLocked ? 'LOCKED' : 'open') + ' (' + DRAWDOWN_LOCK_PCT + '%)';
     const p = L.position;
     $('lm-position').textContent = p ? p.direction + ' ' + p.size + ' ' + p.symbol + ' @ ' + p.entry.toFixed(Feed.getSymbol(p.symbol).digits) + ' · SL ' + p.stop + ' · TP ' + p.target : 'Flat';
-    $('paper-close').disabled = st.fillsPaused || !p;
-    $('paper-long').disabled = st.fillsPaused || Boolean(p);
-    $('paper-short').disabled = st.fillsPaused || Boolean(p);
+    // Buttons stay clickable while the feed is paused: a tap always gives clear feedback (fills at the
+    // last released delayed price during the 20s warm-up, or explains exactly why it cannot fill).
+    $('paper-close').disabled = !p;
+    $('paper-long').disabled = Boolean(p);
+    $('paper-short').disabled = Boolean(p);
+    renderQuickTrade(snap);
     const body = $('lm-trades');
     body.replaceChildren(...L.trades.slice(0, 8).map(t => {
       const tr = document.createElement('tr');
@@ -286,27 +282,117 @@
     }));
   }
 
+  // ---------- Quick Trade (Manual): dollar-amount paper orders, synced with the $5,000 ledger ----------
+  const DEFAULT_AMOUNT = 500;
+  function amountInputs() { return [$('qt-amount'), $('ledger-amount')].filter(Boolean); }
+  function readAmount() {
+    const el = $('qt-amount') || $('ledger-amount');
+    if (!el) return undefined;
+    const raw = String(el.value).trim();
+    if (raw === '') return NaN;
+    return Number(raw);
+  }
+  function syncAmount(from) {
+    for (const el of amountInputs()) if (el !== from) el.value = from.value;
+  }
+  for (const el of amountInputs()) {
+    el.addEventListener('input', () => syncAmount(el));
+    el.addEventListener('change', () => syncAmount(el));
+  }
+  for (const b of document.querySelectorAll('.qt-preset')) {
+    b.addEventListener('click', () => {
+      const v = b.dataset.amount;
+      for (const el of amountInputs()) el.value = v;
+      updateAmountHelp();
+    });
+  }
+  function updateAmountHelp(snap = currentSnapshot()) {
+    const help = $('qt-amount-help');
+    if (!help) return;
+    const bal = snap ? snap.ledger.balance : START_BALANCE;
+    const amt = readAmount();
+    const px = snap ? snap.lastPrice : null;
+    let txt = 'Available paper balance: ' + fmtMoney(bal) + '.';
+    if (Number.isFinite(amt) && amt > 0 && px) {
+      const qty = amt / (px * sym().multiplier);
+      txt += ' ≈ ' + qty.toFixed(sym().assetClass === 'forex' ? 0 : 6) + ' ' + ui.symbol + ' @ ' + fmtP(px) + '.';
+    }
+    help.textContent = txt;
+  }
+
+  function setStatuses(msg) {
+    if ($('paper-status')) $('paper-status').textContent = msg;
+    if ($('qt-status')) $('qt-status').textContent = msg;
+  }
+
+  // Can a manual paper order fill right now? (mirrors session rules; used only for status text)
+  function manualFillReadiness(snap) {
+    if (!snap) return { ok: false, msg: 'Loading market data…' };
+    const st = snap.status;
+    if (snap.lastPrice === null) return { ok: false, msg: 'Waiting for released delayed candles before a paper order can fill.' };
+    if (!st.fillsPaused) return { ok: true, msg: '' };
+    if (st.feedHealth === 'buffering') return { ok: true, warmup: true, msg: 'Warming up the 20s delay buffer — manual paper orders fill now at the last released delayed candle price (' + fmtP(snap.lastPrice) + ').' };
+    if (st.feedHealth === 'disconnected' && /connecting live stream/i.test(st.statusDetail || '')) return { ok: true, warmup: true, msg: 'Connecting to the live stream — manual paper orders fill now at the last released delayed candle price (' + fmtP(snap.lastPrice) + ').' };
+    return { ok: false, msg: st.fillsPausedReason || 'Simulated fills paused.' };
+  }
+
+  function renderQuickTrade(snap) {
+    const box = $('quick-trade');
+    if (!box) return;
+    const L = snap ? snap.ledger : null;
+    const p = L && L.position;
+    const posBox = $('qt-position');
+    posBox.hidden = !p;
+    $('qt-buy').disabled = Boolean(p);
+    $('qt-sell').disabled = Boolean(p);
+    $('qt-close').disabled = !p;
+    for (const el of amountInputs()) el.disabled = Boolean(p);
+    if (p) {
+      const digits = Feed.getSymbol(p.symbol).digits;
+      const notional = p.notionalUsd !== null && p.notionalUsd !== undefined ? p.notionalUsd : p.size * p.entry * p.multiplier;
+      $('qt-position-text').textContent = p.direction + ' ' + p.symbol + ' · ' + fmtMoney(notional) + ' (' + p.size + ') @ ' + p.entry.toFixed(digits);
+      const un = L.unrealizedPnl;
+      const pnlEl = $('qt-position-pnl');
+      pnlEl.textContent = 'Live P&L ' + (un >= 0 ? '+' : '') + fmtMoney(un);
+      pnlEl.dataset.sign = un > 0 ? 'pos' : un < 0 ? 'neg' : 'flat';
+    }
+    updateAmountHelp(snap);
+    const r = manualFillReadiness(snap);
+    box.dataset.ready = r.ok ? (r.warmup ? 'warmup' : 'yes') : 'no';
+    const qs = $('qt-status');
+    // Keep the result of the last action visible unless readiness changed to a blocking state.
+    if (!r.ok) qs.textContent = r.msg;
+    else if (r.warmup && (!qs.textContent || qs.dataset.kind === 'blocked')) { qs.textContent = r.msg; qs.dataset.kind = 'warmup'; }
+    else if (!r.warmup && qs.dataset.kind === 'warmup') { qs.textContent = ''; qs.dataset.kind = ''; }
+    if (!r.ok) qs.dataset.kind = 'blocked';
+  }
+
   function renderAll(snap = currentSnapshot()) {
     renderStatus(snap); renderChart(snap); renderBreakdown(snap); renderSignals(snap); renderLedger(snap);
   }
 
   // ---------- paper orders (gated by delayed session) ----------
-  function openPaper(direction, stop, target, sourceLabel) {
-    if (!ui.session) return;
-    const res = ui.session.openPaperOrder({ direction, stop, target, sourceLabel }, Date.now());
+  function openPaper(direction, stop, target, sourceLabel, amountUsd) {
+    if (!ui.session) { setStatuses('Market session is still loading — try again in a moment.'); return; }
+    const req = { direction, stop, target, sourceLabel, allowReleasedPriceWhilePaused: true };
+    if (amountUsd !== undefined) req.amountUsd = amountUsd;
+    const res = ui.session.openPaperOrder(req, Date.now());
     const statusEl = $('paper-status');
     if (!res.ok) {
       statusEl.textContent = res.reason || ('Order rejected (' + res.code + ').');
     } else {
       const p = res.position;
-      statusEl.textContent = 'Paper ' + p.direction + ' opened @ ' + fmtP(p.entry) + ' (as-of ' + fmtUtcShort(p.openedAt) + ', risk ≈ ' + fmtMoney(p.riskAtStop) + '). Simulated only.';
+      const amtTxt = p.notionalUsd !== null && p.notionalUsd !== undefined ? ' · size ' + fmtMoney(p.notionalUsd) + ' (' + p.size + ')' : '';
+      const fillTxt = res.filledAtLastReleasedPrice ? ' Filled at the last released delayed candle price while the live delay buffer warms up.' : '';
+      statusEl.textContent = 'Paper ' + p.direction + ' opened @ ' + fmtP(p.entry) + amtTxt + ' (as-of ' + fmtUtcShort(p.openedAt) + ', risk ≈ ' + fmtMoney(p.riskAtStop) + '). Simulated only.' + fillTxt;
     }
+    if ($('qt-status')) { $('qt-status').textContent = statusEl.textContent; $('qt-status').dataset.kind = res.ok ? 'ok' : 'blocked'; }
     renderAll();
   }
 
   function closePaper(reason) {
     if (!ui.session) return;
-    const res = ui.session.closePaperOrder({ reason }, Date.now());
+    const res = ui.session.closePaperOrder({ reason, allowReleasedPriceWhilePaused: true }, Date.now());
     const statusEl = $('paper-status');
     if (!res.ok) {
       statusEl.textContent = res.reason || ('Close rejected (' + res.code + ').');
@@ -314,6 +400,7 @@
       const t = res.trade;
       statusEl.textContent = 'Paper position closed (' + t.reason + ') @ ' + fmtP(t.exit) + ' · P&L ' + fmtMoney(t.pnl) + '.';
     }
+    if ($('qt-status')) { $('qt-status').textContent = statusEl.textContent; $('qt-status').dataset.kind = res.ok ? 'ok' : 'blocked'; }
     renderAll();
   }
 
@@ -470,7 +557,9 @@
     const tvSym = Feed.tradingViewSymbol(ui.symbol);
     $('tv-attribution').href = Feed.tradingViewAttributionUrl(ui.symbol);
     $('tv-attribution').textContent = tvSym + ' chart by TradingView';
-    $('tv-futures-note').hidden = sym().assetClass !== 'futures';
+    const fut = $('tv-futures-note');
+    fut.hidden = sym().assetClass !== 'futures';
+    if (!fut.hidden) fut.textContent = 'TradingView proxy: ' + ui.symbol + ' is shown as ' + tvSym + ' (' + (ui.symbol === 'NQ' ? 'US Nas 100' : 'S&P 500') + ' index CFD from OANDA), because CME blocks E-mini futures symbols in the free embedded chart. Signals and paper orders still use the ' + ui.symbol + ' Simulated Demo Stream.';
     if (ui.tvLoadedKey === key) return;
     ui.tvLoadedKey = key;
     host.replaceChildren();
@@ -485,19 +574,10 @@
     script.src = Feed.TRADINGVIEW_SCRIPT;
     script.async = true;
     script.textContent = JSON.stringify(Feed.tradingViewWidgetConfig(ui.symbol, ui.timeframe));
-    script.onerror = () => { $('tv-status').textContent = 'TradingView widget could not load (offline or blocked). The AI Strategy Chart tab still works.'; };
+    script.onerror = () => { $('tv-status').textContent = 'TradingView widget could not load (offline or blocked). Signals and paper trading still work from the background price feed.'; };
     container.append(inner, script);
     host.append(container);
-    $('tv-status').textContent = 'TradingView ' + tvSym + ' · interval ' + Feed.tradingViewInterval(ui.timeframe) + ' (view-only external timing)';
-  }
-
-  function setTab(tab) {
-    ui.tab = tab;
-    $('tab-ai').setAttribute('aria-selected', String(tab === 'ai'));
-    $('tab-tv').setAttribute('aria-selected', String(tab === 'tv'));
-    $('ai-chart-view').hidden = tab !== 'ai';
-    $('tv-chart-view').hidden = tab !== 'tv';
-    if (tab === 'tv') renderTradingView(); else ui.chart.draw();
+    $('tv-status').textContent = 'TradingView ' + tvSym + ' · interval ' + Feed.tradingViewInterval(ui.timeframe) + ' (external timing)';
   }
 
   // ---------- mode toggle (strict isolation between Market (Paper) and Offline Replay) ----------
@@ -542,17 +622,15 @@
 
   $('mode-live').addEventListener('click', () => setMode('live'));
   $('mode-replay').addEventListener('click', () => setMode('replay'));
-  $('tab-ai').addEventListener('click', () => setTab('ai'));
-  $('tab-tv').addEventListener('click', () => setTab('tv'));
   $('live-asset').addEventListener('change', e => {
     const snap = currentSnapshot();
     if (snap && snap.ledger.position) { $('paper-status').textContent = 'Close the open paper position before switching markets. Your open trade and paper account are unchanged.'; e.target.value = ui.assetClass; return; }
-    ui.assetClass = e.target.value; fillSymbols(); startFeed(); if (ui.tab === 'tv') renderTradingView();
+    ui.assetClass = e.target.value; fillSymbols(); startFeed(); renderTradingView();
   });
   $('live-symbol').addEventListener('change', e => {
     const snap = currentSnapshot();
     if (snap && snap.ledger.position) { $('paper-status').textContent = 'Close the open paper position before switching symbols. Your open trade and paper account are unchanged.'; e.target.value = ui.symbol; return; }
-    ui.symbol = e.target.value; startFeed(); if (ui.tab === 'tv') renderTradingView();
+    ui.symbol = e.target.value; startFeed(); renderTradingView();
   });
   $('live-timeframe').addEventListener('change', e => {
     const snap = currentSnapshot();
@@ -561,7 +639,7 @@
       e.target.value = ui.timeframe;
       return;
     }
-    ui.timeframe = e.target.value; startFeed(); if (ui.tab === 'tv') renderTradingView();
+    ui.timeframe = e.target.value; startFeed(); renderTradingView();
     $('paper-status').textContent = 'Timeframe switched to ' + ui.timeframe + '. Paper account balance, realized P&L, and risk locks are preserved.';
   });
   $('live-threshold').addEventListener('change', e => {
@@ -570,43 +648,47 @@
     if (ui.session) ui.session.setThreshold(ui.threshold);
     renderAll();
   });
-  $('chart-zoom-in').addEventListener('click', () => ui.chart.zoom(0.8));
-  $('chart-zoom-out').addEventListener('click', () => ui.chart.zoom(1.25));
-  $('chart-follow').addEventListener('click', () => ui.chart.follow());
   $('clear-selection').addEventListener('click', () => { ui.selected = null; renderAll(); });
   $('paper-order-signal').addEventListener('click', () => {
     const s = ui.selected;
     if (!s || !s.plan) return;
     openPaper(s.direction, s.plan.stop, s.plan.target, 'Manual paper order from selected signal');
   });
-  function manualFromEvaluation(direction) {
+  function manualFromEvaluation(direction, amountUsd) {
     const snap = currentSnapshot();
     const e = snap && snap.evaluation;
     const px = snap ? snap.lastPrice : null;
-    if (!e || px === null) {
-      $('paper-status').textContent = 'Waiting for released delayed bars and price before placing a paper order.';
+    if (px === null) {
+      setStatuses('Waiting for released delayed candles and price before placing a paper order.');
+      return;
+    }
+    if (amountUsd !== undefined && (!Number.isFinite(amountUsd) || amountUsd <= 0)) {
+      setStatuses('Enter a dollar amount greater than $0.');
       return;
     }
     let stop, target;
-    if (e.plan && e.direction === direction) { stop = e.plan.stop; target = e.plan.target; }
+    if (e && e.plan && e.direction === direction) { stop = e.plan.stop; target = e.plan.target; }
     else {
-      const a = e.atr || px * 0.002;
+      const a = (e && e.atr) || px * 0.002;
       const rp = v => Number(v.toFixed(sym().digits));
       stop = rp(direction === 'Long' ? px - 1.5 * a : px + 1.5 * a);
       target = rp(direction === 'Long' ? px + 3 * a : px - 3 * a);
     }
-    openPaper(direction, stop, target, 'Manual paper order');
+    openPaper(direction, stop, target, amountUsd !== undefined ? 'Manual paper order · ' + fmtMoney(amountUsd) : 'Manual paper order', amountUsd);
   }
-  $('paper-long').addEventListener('click', () => manualFromEvaluation('Long'));
-  $('paper-short').addEventListener('click', () => manualFromEvaluation('Short'));
+  $('paper-long').addEventListener('click', () => manualFromEvaluation('Long', readAmount()));
+  $('paper-short').addEventListener('click', () => manualFromEvaluation('Short', readAmount()));
   $('paper-close').addEventListener('click', () => closePaper('Manual close'));
+  if ($('qt-buy')) $('qt-buy').addEventListener('click', () => manualFromEvaluation('Long', readAmount()));
+  if ($('qt-sell')) $('qt-sell').addEventListener('click', () => manualFromEvaluation('Short', readAmount()));
+  if ($('qt-close')) $('qt-close').addEventListener('click', () => closePaper('Manual close'));
 
   // init
   const thBounds = Threshold.uiThresholdBounds();
   $('live-threshold').min = String(thBounds.min); $('live-threshold').max = String(thBounds.max);
   $('live-threshold').value = String(ui.threshold);
   fillSymbols();
-  setTab('ai');
+  renderTradingView();
   if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 980px)').matches) {
     const d = panel.querySelector('.signals-details'); if (d) d.open = false;
   }

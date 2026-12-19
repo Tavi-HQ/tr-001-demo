@@ -229,6 +229,35 @@ button:disabled{opacity:.5;cursor:default}
 .feed-badge[data-kind=simulated-demo]{border-color:#e0a33a;color:#ffe7b8;background:#33260f}
 .feed-health[data-health=simulated-demo]{border-color:#e0a33a;color:#ffe7b8}
 .simulated-demo-banner{padding:.6rem .9rem;border:2px solid #e0a33a;border-radius:12px;background:#33260f;color:#ffe7b8;font-size:.86rem;font-weight:700}
+
+/* Quick Trade (Manual) under the Signals list + ledger amount input */
+.quick-trade{margin-top:.9rem;border:1px solid #5d6b62;border-radius:14px;padding:.8rem .85rem;background:#151a1c}
+.qt-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem}
+.qt-head h3{margin:0;font-size:1rem}
+.qt-pill{font-size:.68rem;font-weight:700;border:1px solid #b58b74;border-radius:99px;padding:.15rem .5rem;color:#ffe0c0}
+.qt-note{font-size:.76rem;margin:.35rem 0 .55rem}
+.qt-amount-label,.ledger-amount-row label{font-size:.8rem;color:var(--muted);font-weight:600}
+.qt-amount-row{display:flex;align-items:center;gap:.35rem;margin-top:.25rem}
+.qt-dollar{font-weight:700;color:var(--gold)}
+.qt-amount,.ledger-amount-row input{width:100%;min-height:44px;font-size:1.05rem;font-weight:700;padding:.4rem .6rem;border-radius:10px;border:1px solid var(--line);background:#101017;color:#f1edf1}
+.qt-presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.35rem;margin-top:.5rem}
+.qt-presets button{min-height:40px;padding:.3rem .2rem;font-size:.8rem}
+.qt-help{font-size:.72rem;margin:.4rem 0 0}
+.qt-actions{display:grid;grid-template-columns:1fr 1fr;gap:.5rem;margin-top:.65rem}
+.qt-actions button,.qt-close{min-height:48px;font-size:1rem;font-weight:800;border:0;border-radius:12px;touch-action:manipulation}
+.qt-buy{background:#1f9d62;color:#fff}
+.qt-sell{background:#c9404a;color:#fff}
+.qt-buy:disabled,.qt-sell:disabled{opacity:.45}
+.qt-position{margin-top:.7rem;border-top:1px solid var(--line);padding-top:.6rem;display:grid;gap:.35rem}
+.qt-position-text{margin:0;font-size:.84rem;font-weight:650}
+.qt-position-pnl{margin:0;font-size:1.05rem;font-weight:800}
+.qt-position-pnl[data-sign=pos]{color:#86e2b9}.qt-position-pnl[data-sign=neg]{color:#f1a1a1}
+.qt-close{background:#e7aa76;color:#25190f;width:100%}
+.qt-status{font-size:.76rem;margin:.55rem 0 0;color:var(--muted);min-height:1em}
+.qt-status[data-kind=blocked]{color:#f7c9cc}
+.ledger-amount-row{display:flex;align-items:center;gap:.6rem;margin:.8rem 0 .2rem}
+.ledger-amount-row input{max-width:180px}
+button,.qt-preset{touch-action:manipulation}
 .guide-dots{display:flex;gap:.45rem;justify-content:center;margin-top:1.1rem}
 .guide-dot{width:9px;height:9px;border-radius:50%;background:#5a4d5e;transition:background .15s,transform .15s}
 .guide-dot.active{background:#e0a98f;transform:scale(1.25)}

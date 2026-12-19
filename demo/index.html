@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Trading Studio</title>
 <link rel="stylesheet" href="style.css">
-<script defer src="../src/threshold.js"></script><script defer src="../src/position-sizing.js"></script><script defer src="../src/risk-drawdown.js"></script><script defer src="../src/replay-ledger.js"></script><script defer src="../src/fvg-adapter.js"></script><script defer src="../fixtures/offline-replay-sample.cjs"></script><script defer src="engine.js"></script><script defer src="app.js"></script><script defer src="../src/multi-strategy.js"></script><script defer src="../src/live-feed.js"></script><script defer src="../src/delayed-market-session.js"></script><script defer src="live-chart.js"></script><script defer src="offline-replay-ui.js"></script><script defer src="live-trading-ui.js"></script>
+<script defer src="../src/threshold.js"></script><script defer src="../src/position-sizing.js"></script><script defer src="../src/risk-drawdown.js"></script><script defer src="../src/replay-ledger.js"></script><script defer src="../src/fvg-adapter.js"></script><script defer src="../fixtures/offline-replay-sample.cjs"></script><script defer src="engine.js"></script><script defer src="app.js"></script><script defer src="../src/multi-strategy.js"></script><script defer src="../src/live-feed.js"></script><script defer src="../src/delayed-market-session.js"></script><script defer src="offline-replay-ui.js"></script><script defer src="live-trading-ui.js"></script>
 </head>
 <body>
 <div class="shell">
@@ -44,11 +44,7 @@
   <div class="live-grid">
     <section class="panel live-chart-panel" aria-labelledby="live-market-title">
       <div class="section-head">
-        <div><h2 id="live-market-title">Market (Paper) delayed chart</h2><p>Multi-method AI trade quality: Fair Value Gap + trend/structure + momentum + liquidity/volume + volatility/R:R.</p></div>
-        <div class="chart-tabs" role="tablist" aria-label="Chart view">
-          <button id="tab-ai" type="button" role="tab" aria-selected="true" aria-controls="ai-chart-view">AI Strategy Chart</button>
-          <button id="tab-tv" type="button" role="tab" aria-selected="false" aria-controls="tv-chart-view">TradingView Live Chart</button>
-        </div>
+        <div><h2 id="live-market-title">TradingView Live Chart</h2><p>Multi-method AI trade quality: Fair Value Gap + trend/structure + momentum + liquidity/volume + volatility/R:R.</p></div>
       </div>
       <div class="live-controls controls">
         <label>Asset class <select id="live-asset"><option value="crypto">Crypto</option><option value="stocks">Stocks</option><option value="forex">Forex</option><option value="futures">E-mini Futures</option></select></label>
@@ -56,19 +52,9 @@
         <label>Timeframe <select id="live-timeframe"><option>1m</option><option>5m</option><option>15m</option><option>1h</option></select></label>
         <label>Threshold (50–85) <input id="live-threshold" type="number" min="50" max="85" step="1" value="70"></label>
       </div>
-      <div id="ai-chart-view" role="tabpanel" aria-labelledby="tab-ai">
-        <canvas id="live-chart" role="img" aria-label="Live candlestick chart with multi-method strategy overlays"></canvas>
-        <div class="controls chart-tools-row">
-          <button id="chart-zoom-in" class="secondary" type="button">Zoom in</button>
-          <button id="chart-zoom-out" class="secondary" type="button">Zoom out</button>
-          <button id="chart-follow" class="secondary" type="button">Follow latest</button>
-          <span class="muted">Scroll to zoom · drag to pan · double-click to follow · hover for OHLCV</span>
-        </div>
-        <div class="legend"><span class="fvg-bull-key">■ Bullish FVG</span><span class="fvg-bear-key">■ Bearish FVG</span><span class="ema9-key">━ EMA 9</span><span class="trend-key">━ EMA 21</span><span class="ema50-key">━ EMA 50</span><span class="range-key">┄ Liquidity BSL/SSL</span><span class="drawing-key">┄ Entry</span><span class="exit-key">┄ Stop / target</span></div>
-      </div>
-      <div id="tv-chart-view" role="tabpanel" aria-labelledby="tab-tv" hidden>
-        <p class="muted tv-note">TradingView's external free widget is view-only and carries TradingView's own exchange timing (not connected to the 20s-delayed cutoff or $5,000 paper ledger); the AI Strategy Chart tab runs the unified delayed-cutoff multi-method engine and paper overlays.</p>
-        <p class="muted tv-note" id="tv-futures-note" hidden>Note: TradingView's free embedded widget currently shows "This symbol isn't available here" for CME E-mini futures (ES, NQ) because of exchange data restrictions; use the AI Strategy Chart tab for ES/NQ, or open the symbol on TradingView via the link below.</p>
+      <div id="tv-chart-view">
+        <p class="muted tv-note">TradingView chart with its drawing and analysis tools on the left side toolbar. TradingView carries its own exchange timing (not connected to the $5,000 paper ledger). Signals and paper orders use the background Market (Paper) price feed shown in the status strip above.</p>
+        <p class="muted tv-note" id="tv-futures-note" hidden></p>
         <div id="tv-widget" class="tv-widget"></div>
         <p class="tv-attribution-line"><a id="tv-attribution" href="https://www.tradingview.com/" target="_blank" rel="noopener nofollow">Chart by TradingView</a> · <span id="tv-status" class="muted"></span></p>
       </div>
@@ -76,13 +62,39 @@
     <aside class="panel signals-panel" aria-labelledby="signals-title">
       <details class="signals-details" open>
         <summary><span id="signals-title">Signals</span> <span class="sig-count" id="signals-count">0</span></summary>
-        <p class="muted signals-note">Multi-method signals on completed bars. Click a signal to highlight it on the chart — clicking never places an order.</p>
+        <p class="muted signals-note">Multi-method signals on completed bars. Tap a signal to see its entry, stop, target, and strategy details — tapping never places an order.</p>
         <ul id="signals-list" class="signals-list"></ul>
         <div id="signal-actions" class="signal-actions" hidden>
           <p id="selected-signal-text" class="muted"></p>
           <div class="controls"><button id="paper-order-signal" type="button">Place paper order (manual)</button><button id="clear-selection" class="secondary" type="button">Clear highlight</button></div>
         </div>
       </details>
+      <section id="quick-trade" class="quick-trade" aria-labelledby="quick-trade-title">
+        <div class="qt-head"><h3 id="quick-trade-title">Quick Trade (Manual)</h3><span class="qt-pill">Paper only</span></div>
+        <p class="muted qt-note">Trade on your own without a signal. Enter a dollar amount, then tap Buy or Sell.</p>
+        <label class="qt-amount-label" for="qt-amount">Amount ($)</label>
+        <div class="qt-amount-row">
+          <span class="qt-dollar" aria-hidden="true">$</span>
+          <input id="qt-amount" class="qt-amount" type="number" inputmode="decimal" min="10" step="50" value="500" aria-describedby="qt-amount-help">
+        </div>
+        <div class="qt-presets" role="group" aria-label="Quick amounts">
+          <button type="button" class="secondary qt-preset" data-amount="250">$250</button>
+          <button type="button" class="secondary qt-preset" data-amount="500">$500</button>
+          <button type="button" class="secondary qt-preset" data-amount="1000">$1,000</button>
+          <button type="button" class="secondary qt-preset" data-amount="2500">$2,500</button>
+        </div>
+        <p id="qt-amount-help" class="muted qt-help">Up to your available paper balance.</p>
+        <div class="qt-actions">
+          <button id="qt-buy" class="qt-buy" type="button">Buy (Long)</button>
+          <button id="qt-sell" class="qt-sell" type="button">Sell (Short)</button>
+        </div>
+        <div id="qt-position" class="qt-position" hidden>
+          <p id="qt-position-text" class="qt-position-text"></p>
+          <p id="qt-position-pnl" class="qt-position-pnl">P&amp;L $0.00</p>
+          <button id="qt-close" class="qt-close" type="button">Close Position</button>
+        </div>
+        <p id="qt-status" class="qt-status" role="status" aria-live="polite"></p>
+      </section>
     </aside>
   </div>
   <div class="live-grid lower">
@@ -102,6 +114,10 @@
         <div><dt>Risk locks</dt><dd id="lm-locks">—</dd></div>
         <div><dt>Position</dt><dd id="lm-position">Flat</dd></div>
       </dl>
+      <div class="ledger-amount-row">
+        <label for="ledger-amount">Amount ($)</label>
+        <input id="ledger-amount" type="number" inputmode="decimal" min="10" step="50" value="500">
+      </div>
       <div class="controls">
         <button id="paper-long" type="button">Paper Buy (Long)</button>
         <button id="paper-short" type="button">Paper Sell (Short)</button>
